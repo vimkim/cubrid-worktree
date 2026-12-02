@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .errors import CliError
+
+_TICKET_SPACE_RE = re.compile(r"^(?!PR-)[A-Za-z][A-Za-z0-9]*-\d+$", re.IGNORECASE)
 
 
 def _run_json_cmd(cmd: list[str], *, allowed: tuple[int, ...] = (0,)) -> tuple[int, dict[str, Any]]:
@@ -56,6 +59,11 @@ def _find_workspace(label: str) -> dict[str, Any] | None:
     for ws in workspaces:
         if isinstance(ws, dict) and str(ws.get("label", "")).casefold() == target:
             return ws
+    if _TICKET_SPACE_RE.fullmatch(label):
+        pr_pattern = re.compile(rf"^{re.escape(label)}-pr-\d+$", re.IGNORECASE)
+        for ws in workspaces:
+            if isinstance(ws, dict) and pr_pattern.fullmatch(str(ws.get("label", ""))):
+                return ws
     return None
 
 

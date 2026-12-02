@@ -175,6 +175,109 @@ class HerdrPlacementTest(unittest.TestCase):
         self.assertEqual(res_open["status"], "focused_existing")
         self.assertEqual(res_open["tab_id"], "w15:t1")
 
+    def test_reuses_pr_suffixed_ticket_space_for_new_tab(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"w10","label":"CBRD-28099-pr-8843"}]}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "tab", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"tab":{"tab_id":"w10:t2"},"root_pane":{"pane_id":"w10:p2"}}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "workspace", "focus"]:
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            res = open_in_herdr(
+                self.derived_path,
+                "CBRD-28099",
+                tab_label="bench",
+                focus=True,
+                new_tab=True,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "tab_created")
+        self.assertEqual(res["workspace_id"], "w10")
+        self.assertEqual(res["space_label"], "CBRD-28099-pr-8843")
+        self.assertEqual(res["tab_id"], "w10:t2")
+
+    def test_prefers_exact_ticket_space_over_pr_suffixed_space(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"w10","label":"CBRD-28099-pr-8843"},{"workspace_id":"w11","label":"CBRD-28099"}]}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "tab", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"tab":{"tab_id":"w11:t2"},"root_pane":{"pane_id":"w11:p2"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            res = open_in_herdr(
+                self.derived_path,
+                "CBRD-28099",
+                tab_label="bench",
+                focus=False,
+                new_tab=True,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "tab_created")
+        self.assertEqual(res["workspace_id"], "w11")
+        self.assertEqual(res["space_label"], "CBRD-28099")
+
+    def test_does_not_reuse_unrelated_suffix_space(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"w12","label":"CBRD-28099-review"}]}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "workspace", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspace":{"workspace_id":"w13"},"tab":{"tab_id":"w13:t1"},"root_pane":{"pane_id":"w13:p1"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            res = open_in_herdr(
+                self.primary_path,
+                "CBRD-28099",
+                focus=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "workspace_created")
+        self.assertEqual(res["workspace_id"], "w13")
+        self.assertEqual(res["space_label"], "CBRD-28099")
+
 
 def json_str(path: Path) -> str:
     import json
