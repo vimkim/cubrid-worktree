@@ -238,18 +238,14 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertIn("Retry preparation with:", err["fix"])
         self.assertTrue((self.parent / "CBRD-27325").is_dir())
 
-    def test_review_with_herdr_opens_ticket_pr_space(self) -> None:
+    def test_review_with_herdr_opens_ticket_pr_space_or_sub_tab(self) -> None:
         herdr_cmds: list[list[str]] = []
+        workspaces_json = '{"result":{"workspaces":[]}}'
 
         def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if command[:3] == ["herdr", "workspace", "list"]:
                 herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(
-                    command,
-                    0,
-                    '{"result":{"workspaces":[{"workspace_id":"w1","label":"CBRD-27325"}]}}',
-                    "",
-                )
+                return subprocess.CompletedProcess(command, 0, workspaces_json, "")
             if command[:3] == ["herdr", "workspace", "create"]:
                 herdr_cmds.append(list(command))
                 return subprocess.CompletedProcess(
@@ -258,6 +254,20 @@ class ReviewWorkflowTest(unittest.TestCase):
                     '{"result":{"workspace":{"workspace_id":"w2"},"tab":{"tab_id":"w2:t1"},"root_pane":{"pane_id":"w2:p1"}}}',
                     "",
                 )
+            if command[:3] == ["herdr", "pane", "list"]:
+                herdr_cmds.append(list(command))
+                return subprocess.CompletedProcess(command, 0, '{"result":{"panes":[]}}', "")
+            if command[:3] == ["herdr", "tab", "create"]:
+                herdr_cmds.append(list(command))
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    '{"result":{"tab":{"tab_id":"w1:t2"},"root_pane":{"pane_id":"w1:p2"}}}',
+                    "",
+                )
+            if command[:3] == ["herdr", "workspace", "focus"]:
+                herdr_cmds.append(list(command))
+                return subprocess.CompletedProcess(command, 0, "{}", "")
             return self._subprocess_run(command, **kwargs)
 
         env = dict(self._env())
@@ -288,6 +298,24 @@ class ReviewWorkflowTest(unittest.TestCase):
             ],
             herdr_cmds,
         )
+
+        # When the ticket Space already exists, reuse it with a `review-pr-7887` sub-tab.
+        herdr_cmds.clear()
+        workspaces_json = '{"result":{"workspaces":[{"workspace_id":"w1","label":"CBRD-27325"}]}}'
+        stdout2 = io.StringIO()
+        stderr2 = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+            redirect_stdout(stdout2),
+            redirect_stderr(stderr2),
+        ):
+            code2 = main(["review", "7887", "--reuse", "--no-prepare", "--json"], env=env)
+        self.assertEqual(code2, 0, stderr2.getvalue())
+        data2 = json.loads(stdout2.getvalue())["data"]
+        self.assertEqual(data2["herdr"]["status"], "tab_created")
+        self.assertEqual(data2["herdr"]["workspace_id"], "w1")
+        self.assertEqual(data2["herdr"]["tab_label"], "review-pr-7887")
 
     def test_name_pr_is_read_only_and_handles_variants(self) -> None:
         code1, out1, err1 = self._run_cli("name", "--pr", "7887", "--json")

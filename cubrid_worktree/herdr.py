@@ -309,7 +309,7 @@ def open_review_in_herdr(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Open a PR review worktree in its dedicated `<TICKET>-pr-<N>-review` (or `PR-<N>-review`) Space."""
+    """Open a PR review worktree in a `review-pr-<N>` tab of an existing ticket Space, or an isolated `-review` Space."""
     resolved_ticket: str | None = None
     if isinstance(ticket, str) and ticket.strip():
         resolved_ticket = ticket.strip().upper()
@@ -358,6 +358,19 @@ def open_review_in_herdr(
             focus=focus,
             new_tab=new_tab,
         )
+
+    if resolved_ticket:
+        ticket_ws = _find_workspace(resolved_ticket, workspaces=workspaces)
+        if ticket_ws is not None:
+            review_tab_label = tab_label or f"review-pr-{pr_number}"
+            return _open_in_existing_workspace(
+                ticket_ws,
+                target_path,
+                str(ticket_ws.get("label", resolved_ticket)),
+                review_tab_label,
+                focus=focus,
+                new_tab=new_tab,
+            )
 
     workspace_id, tab_id, pane_id = _create_space(target_path, space_label, focus=focus)
     if tab_label and tab_id:

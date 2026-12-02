@@ -283,7 +283,7 @@ class HerdrPlacementTest(unittest.TestCase):
             self.commands.append(list(cmd))
             if cmd[:3] == ["herdr", "workspace", "list"]:
                 return subprocess.CompletedProcess(
-                    cmd, 0, '{"result":{"workspaces":[{"workspace_id":"w9","label":"CBRD-28099"}]}}', ""
+                    cmd, 0, '{"result":{"workspaces":[{"workspace_id":"w9","label":"CBRD-29999"}]}}', ""
                 )
             if cmd[:3] == ["herdr", "workspace", "create"]:
                 return subprocess.CompletedProcess(
@@ -322,6 +322,37 @@ class HerdrPlacementTest(unittest.TestCase):
             ],
             self.commands,
         )
+
+    def test_open_review_in_herdr_uses_sub_tab_in_existing_ticket_space(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, '{"result":{"workspaces":[{"workspace_id":"w9","label":"CBRD-28099"}]}}', ""
+                )
+            if cmd[:3] == ["herdr", "tab", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"tab":{"tab_id":"w9:t2"},"root_pane":{"pane_id":"w9:p2"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            res = open_review_in_herdr(
+                self.derived_path,
+                7887,
+                ticket="cbrd-28099",
+                focus=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "tab_created")
+        self.assertEqual(res["workspace_id"], "w9")
+        self.assertEqual(res["tab_id"], "w9:t2")
+        self.assertEqual(res["space_label"], "CBRD-28099")
+        self.assertEqual(res["tab_label"], "review-pr-7887")
 
     def test_open_review_in_herdr_uses_pr_label_when_unticketed(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:

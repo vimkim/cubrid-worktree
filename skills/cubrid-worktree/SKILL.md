@@ -96,6 +96,6 @@ Use the result to decide whether to reuse an existing worktree (`open` or `--reu
 Invoking this workflow authorizes `cubrid-worktree` to place worktrees into Herdr when `HERDR_ENV=1`:
 
 - Implementation and derived ticket worktrees share one Space (`CBRD-NNNNN`), with derived worktrees opened as Tabs inside that Space.
-- PR review checkouts open in an isolated `<TICKET>-pr-<N>-review` Space (falling back to `PR-<N>-review` when unticketed).
+- PR review checkouts open as a `review-pr-<N>` Tab inside an existing ticket Space when present, or in an isolated `<TICKET>-pr-<N>-review` Space (`PR-<N>-review` when unticketed) otherwise.
 
 Report the created, opened, or deleted worktree path, branch (including kept/deleted status on delete), `cubrid-role`, submodule cleanup summary (if applicable), and Herdr location (`<workspace>, tab <label> (<tab_id>), pane <pane_id>`). If the user also asks to launch a coding agent in that new tab, follow the active Herdr and global agent-launch rules.
