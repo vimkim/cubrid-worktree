@@ -211,14 +211,37 @@ def extract_single_ticket(text: str) -> str | None:
     return None
 
 
+def review_space_label(
+    pr_number: int,
+    *,
+    ticket: str | None = None,
+    title: str | None = None,
+) -> str:
+    """Return `<TICKET>-pr-<N>` when a ticket key is present, else `PR-<N>`."""
+    resolved_ticket: str | None = None
+    if isinstance(ticket, str) and ticket.strip():
+        resolved_ticket = ticket.strip().upper()
+    elif title is not None:
+        resolved_ticket = extract_ticket_from_title(title)
+    if resolved_ticket:
+        return f"{resolved_ticket}-pr-{pr_number}"
+    return f"PR-{pr_number}"
+
+
 def choose_review_target(
     pr_number: int,
     title: str,
     is_occupied: Callable[[str], bool],
 ) -> ParsedTarget:
     ticket = extract_ticket_from_title(title)
+    space_label = review_space_label(pr_number, ticket=ticket)
     if ticket is None:
         return parse_target(f"PR-{pr_number}")
-    if not is_occupied(ticket):
-        return parse_target(ticket)
-    return parse_target(f"{ticket}-pr-{pr_number}")
+    target = parse_target(ticket) if not is_occupied(ticket) else parse_target(f"{ticket}-pr-{pr_number}")
+    return ParsedTarget(
+        name=target.name,
+        ticket=target.ticket,
+        summary=target.summary,
+        space_label=space_label,
+        tab_label=None,
+    )

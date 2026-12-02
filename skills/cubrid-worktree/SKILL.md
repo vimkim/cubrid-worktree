@@ -59,9 +59,10 @@ Use the result to decide whether to reuse an existing worktree (`open` or `--reu
 
   Add `--no-fetch`, `--no-prepare`, `--no-herdr`, `--no-focus`, `--reuse`, or `--existing-branch` (to attach a local branch not checked out in any worktree) when needed.
 
-- **PR code review**:
+- **PR code review** (and read-only naming lookup):
 
   ```bash
+  cubrid-worktree name --pr 7887 --json
   cubrid-worktree review 7887 --json
   cubrid-worktree review --interactive
   ```
@@ -94,7 +95,7 @@ Use the result to decide whether to reuse an existing worktree (`open` or `--reu
 
 Invoking this workflow authorizes `cubrid-worktree` to place worktrees into Herdr when `HERDR_ENV=1`:
 
-- If no Herdr Space exists for the ticket (`CBRD-NNNNN`, or `PR-<N>`), it creates a new Space (`herdr-next-to-current` or `herdr workspace create`) and renames the initial tab to `<summary>` when starting with a derived worktree.
-- If a Space for that ticket already exists, it creates a new Tab inside that existing Space with `--cwd` set to the worktree.
+- Implementation and derived ticket worktrees share one Space (`CBRD-NNNNN`), with derived worktrees opened as Tabs inside that Space.
+- PR review checkouts open in an isolated `<TICKET>-pr-<N>` Space (falling back to `PR-<N>` when unticketed).
 
 Report the created, opened, or deleted worktree path, branch (including kept/deleted status on delete), `cubrid-role`, submodule cleanup summary (if applicable), and Herdr location (`<workspace>, tab <label> (<tab_id>), pane <pane_id>`). If the user also asks to launch a coding agent in that new tab, follow the active Herdr and global agent-launch rules.

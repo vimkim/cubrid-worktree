@@ -24,8 +24,8 @@ from .git_ops import (
     set_branch_pr_url,
     set_branch_role,
 )
-from .herdr import open_in_herdr
-from .naming import choose_review_target, extract_ticket_from_title, parse_pr_selector
+from .herdr import open_review_in_herdr
+from .naming import choose_review_target, extract_ticket_from_title, parse_pr_selector, review_space_label
 from .prepare import is_worktree_prepared, run_prepare
 
 
@@ -260,6 +260,56 @@ def select_candidate_interactive(
     return by_url[selected_url]
 
 
+def name_pr(
+    pr_selector: str,
+    config: Config,
+    control_dir: Path,
+    *,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Resolve PR review ticket, worktree name, and Herdr space_label without mutating state."""
+    if title is not None:
+        number, canonical_url = parse_pr_selector(pr_selector, config.repository)
+        clean_title = title.strip()
+    else:
+        number, clean_title, canonical_url = load_pr_details(pr_selector, config, control_dir)
+
+    worktrees = list_worktrees(control_dir)
+    ticket = extract_ticket_from_title(clean_title)
+    existing = find_existing_pr_worktree(worktrees, number, canonical_url, ticket)
+    if existing is not None:
+        resolved_ticket = existing.ticket or ticket
+        space_label = review_space_label(number, ticket=resolved_ticket)
+        return {
+            "action": "name",
+            "pr_number": number,
+            "pr_url": canonical_url,
+            "title": clean_title,
+            "ticket": resolved_ticket,
+            "name": existing.path.name,
+            "space_label": space_label,
+            "path": os.fspath(existing.path),
+            "existing": True,
+        }
+
+    target = choose_review_target(
+        number,
+        clean_title,
+        lambda name: is_target_occupied(control_dir, config.parent_dir, name, worktrees),
+    )
+    return {
+        "action": "name",
+        "pr_number": number,
+        "pr_url": canonical_url,
+        "title": clean_title,
+        "ticket": target.ticket,
+        "name": target.name,
+        "space_label": target.space_label,
+        "path": os.fspath(config.parent_dir / target.name),
+        "existing": False,
+    }
+
+
 def review_pr(
     pr_selector: str,
     config: Config,
@@ -291,17 +341,14 @@ def review_pr(
             if (not prepare or is_worktree_prepared(existing.path))
             else run_prepare(config, existing.path, dry_run=dry_run)
         )
-        if existing.ticket and existing.path.name.casefold().startswith(f"{existing.ticket.casefold()}-"):
-            tab_label = existing.path.name[len(existing.ticket) + 1 :]
-        elif existing.ticket and existing.path.name.casefold() == existing.ticket.casefold():
-            tab_label = None
-        else:
-            tab_label = existing.path.name
+        resolved_ticket = existing.ticket or ticket
+        space_label = review_space_label(number, ticket=resolved_ticket)
         herdr_result = (
-            open_in_herdr(
+            open_review_in_herdr(
                 existing.path,
-                existing.ticket or f"PR-{number}",
-                tab_label=tab_label,
+                number,
+                ticket=resolved_ticket,
+                tab_label=None,
                 focus=focus,
                 new_tab=False,
                 force=force_herdr,
@@ -318,8 +365,9 @@ def review_pr(
             "pr_number": number,
             "pr_url": canonical_url,
             "title": title,
-            "ticket": existing.ticket,
+            "ticket": resolved_ticket,
             "name": existing.path.name,
+            "space_label": space_label,
             "branch": existing.branch,
             "role": existing.role or "review",
             "path": os.fspath(existing.path),
@@ -351,9 +399,10 @@ def review_pr(
             else {"status": "skipped", "reason": "disabled"}
         )
         herdr_result = (
-            open_in_herdr(
+            open_review_in_herdr(
                 target_path,
-                target.space_label,
+                number,
+                ticket=target.ticket,
                 tab_label=target.tab_label,
                 focus=focus,
                 new_tab=True,
@@ -373,6 +422,7 @@ def review_pr(
             "title": title,
             "ticket": target.ticket,
             "name": target.name,
+            "space_label": target.space_label,
             "branch": target.name,
             "role": "review",
             "path": os.fspath(target_path),
@@ -413,9 +463,10 @@ def review_pr(
         else {"status": "skipped", "reason": "disabled"}
     )
     herdr_result = (
-        open_in_herdr(
+        open_review_in_herdr(
             target_path,
-            target.space_label,
+            number,
+            ticket=target.ticket,
             tab_label=target.tab_label,
             focus=focus,
             new_tab=True,
@@ -435,6 +486,7 @@ def review_pr(
         "title": title,
         "ticket": target.ticket,
         "name": target.name,
+        "space_label": target.space_label,
         "branch": target.name,
         "role": "review",
         "path": os.fspath(target_path),

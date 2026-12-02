@@ -143,6 +143,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "CBRD-27325")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
         self.assertEqual(data["branch"], "CBRD-27325")
         self.assertEqual(data["role"], "review")
         self.assertEqual(self.branches["CBRD-27325"]["cubrid-role"], "review")
@@ -163,6 +164,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
         self.assertEqual(data["branch"], "CBRD-27325-pr-7887")
         self.assertEqual(data["role"], "review")
 
@@ -172,6 +174,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "PR-9001")
+        self.assertEqual(data["space_label"], "PR-9001")
         self.assertIsNone(data["ticket"])
 
     def test_interactive_detects_legacy_existing_review_and_reuses_when_requested(self) -> None:
@@ -193,6 +196,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         data_reuse = json.loads(stdout_reuse)["data"]
         self.assertTrue(data_reuse["reused"])
         self.assertEqual(data_reuse["name"], "review-CBRD-27325-pr-7887")
+        self.assertEqual(data_reuse["space_label"], "CBRD-27325-pr-7887")
 
     def test_review_all_continues_on_failure_and_skips_existing(self) -> None:
         self.pr_titles[7888] = "[CBRD-28888] Another fix"
@@ -233,6 +237,146 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(err["code"], "PREPARE_FAILED")
         self.assertIn("Retry preparation with:", err["fix"])
         self.assertTrue((self.parent / "CBRD-27325").is_dir())
+
+    def test_review_with_herdr_opens_ticket_pr_space(self) -> None:
+        herdr_cmds: list[list[str]] = []
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[:3] == ["herdr", "workspace", "list"]:
+                herdr_cmds.append(list(command))
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"w1","label":"CBRD-27325"}]}}',
+                    "",
+                )
+            if command[:3] == ["herdr", "workspace", "create"]:
+                herdr_cmds.append(list(command))
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    '{"result":{"workspace":{"workspace_id":"w2"},"tab":{"tab_id":"w2:t1"},"root_pane":{"pane_id":"w2:p1"}}}',
+                    "",
+                )
+            return self._subprocess_run(command, **kwargs)
+
+        env = dict(self._env())
+        env["HERDR_ENV"] = "1"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(["review", "7887", "--no-prepare", "--json"], env=env)
+        self.assertEqual(code, 0, stderr.getvalue())
+        data = json.loads(stdout.getvalue())["data"]
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887")
+        self.assertIn(
+            [
+                "herdr",
+                "workspace",
+                "create",
+                "--cwd",
+                os.fspath(self.parent / "CBRD-27325"),
+                "--label",
+                "CBRD-27325-pr-7887",
+                "--focus",
+            ],
+            herdr_cmds,
+        )
+
+    def test_name_pr_is_read_only_and_handles_variants(self) -> None:
+        code1, out1, err1 = self._run_cli("name", "--pr", "7887", "--json")
+        self.assertEqual(code1, 0, err1)
+        data1 = json.loads(out1)["data"]
+        self.assertEqual(data1["action"], "name")
+        self.assertEqual(data1["ticket"], "CBRD-27325")
+        self.assertEqual(data1["name"], "CBRD-27325")
+        self.assertEqual(data1["space_label"], "CBRD-27325-pr-7887")
+        self.assertFalse(data1["existing"])
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "checkout"] for cmd, _ in self.calls))
+        self.assertFalse(any(cmd[:3] == ["git", "config", "--local"] and "--replace-all" in cmd for cmd, _ in self.calls))
+
+        # Occupied ticket dir -> name resolves CBRD-27325-pr-7887 for both worktree and space_label.
+        occupied = self.parent / "CBRD-27325"
+        occupied.mkdir()
+        self.registered_paths.append(occupied)
+        self.branches["CBRD-27325"] = {"path": os.fspath(occupied), "cubrid-role": "implement"}
+        code2, out2, err2 = self._run_cli("name", "--pr", "7887", "--json")
+        self.assertEqual(code2, 0, err2)
+        data2 = json.loads(out2)["data"]
+        self.assertEqual(data2["name"], "CBRD-27325-pr-7887")
+        self.assertEqual(data2["space_label"], "CBRD-27325-pr-7887")
+        self.assertFalse(data2["existing"])
+
+        # --plain output
+        code_plain, out_plain, err_plain = self._run_cli("name", "--pr", "7887", "--plain")
+        self.assertEqual(code_plain, 0, err_plain)
+        self.assertEqual(out_plain.strip(), "CBRD-27325\tCBRD-27325-pr-7887\tCBRD-27325-pr-7887")
+
+        # Unticketed PR -> PR-<N>
+        self.pr_titles[9001] = "Fix typo in docs"
+        code3, out3, err3 = self._run_cli("name", "--pr", "9001", "--json")
+        self.assertEqual(code3, 0, err3)
+        data3 = json.loads(out3)["data"]
+        self.assertIsNone(data3["ticket"])
+        self.assertEqual(data3["name"], "PR-9001")
+        self.assertEqual(data3["space_label"], "PR-9001")
+
+        # --title bypasses gh pr view
+        self.calls.clear()
+        code4, out4, err4 = self._run_cli(
+            "name", "--pr", "8888", "--title", "[CBRD-29000] Offline title", "--json"
+        )
+        self.assertEqual(code4, 0, err4)
+        data4 = json.loads(out4)["data"]
+        self.assertEqual(data4["ticket"], "CBRD-29000")
+        self.assertEqual(data4["space_label"], "CBRD-29000-pr-8888")
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "view"] for cmd, _ in self.calls))
+
+        # Existing review worktree reports existing=True
+        existing_rev = self.parent / "CBRD-27325-pr-7887"
+        existing_rev.mkdir()
+        self.registered_paths.append(existing_rev)
+        self.branches["CBRD-27325-pr-7887"] = {
+            "path": os.fspath(existing_rev),
+            "pr-url": "https://github.com/CUBRID/cubrid/pull/7887",
+            "cubrid-role": "review",
+        }
+        code5, out5, err5 = self._run_cli("name", "--pr", "7887", "--json")
+        self.assertEqual(code5, 0, err5)
+        data5 = json.loads(out5)["data"]
+        self.assertTrue(data5["existing"])
+        self.assertEqual(data5["name"], "CBRD-27325-pr-7887")
+        self.assertEqual(data5["space_label"], "CBRD-27325-pr-7887")
+
+    def test_open_review_worktree_uses_review_space_label(self) -> None:
+        rev_path = self.parent / "CBRD-27325"
+        rev_path.mkdir()
+        self.registered_paths.append(rev_path)
+        self.branches["CBRD-27325"] = {
+            "path": os.fspath(rev_path),
+            "pr-url": "https://github.com/CUBRID/cubrid/pull/7887",
+            "cubrid-role": "review",
+        }
+        env = dict(self._env())
+        env["HERDR_ENV"] = "1"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=self._subprocess_run),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(["open", "CBRD-27325", "--dry-run", "--json"], env=env)
+        self.assertEqual(code, 0, stderr.getvalue())
+        data = json.loads(stdout.getvalue())["data"]
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887")
 
 
 if __name__ == "__main__":

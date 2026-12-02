@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import CliError
+from .naming import review_space_label
 
 _TICKET_SPACE_RE = re.compile(r"^(?!PR-)[A-Za-z][A-Za-z0-9]*-\d+$", re.IGNORECASE)
 
@@ -245,3 +246,30 @@ def open_in_herdr(
         "space_label": space_label,
         "tab_label": tab_label,
     }
+
+
+def open_review_in_herdr(
+    target_path: Path,
+    pr_number: int,
+    *,
+    ticket: str | None = None,
+    title: str | None = None,
+    tab_label: str | None = None,
+    focus: bool = True,
+    new_tab: bool = True,
+    force: bool = False,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Open a PR review worktree in its dedicated `<TICKET>-pr-<N>` (or `PR-<N>`) Space."""
+    space_label = review_space_label(pr_number, ticket=ticket, title=title)
+    return open_in_herdr(
+        target_path,
+        space_label,
+        tab_label=tab_label,
+        focus=focus,
+        new_tab=new_tab,
+        force=force,
+        dry_run=dry_run,
+        env=env,
+    )

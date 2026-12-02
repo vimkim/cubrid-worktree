@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from cubrid_worktree.errors import CliError
-from cubrid_worktree.herdr import open_in_herdr
+from cubrid_worktree.herdr import open_in_herdr, open_review_in_herdr
 
 
 class HerdrPlacementTest(unittest.TestCase):
@@ -277,6 +277,80 @@ class HerdrPlacementTest(unittest.TestCase):
         self.assertEqual(res["status"], "workspace_created")
         self.assertEqual(res["workspace_id"], "w13")
         self.assertEqual(res["space_label"], "CBRD-28099")
+
+    def test_open_review_in_herdr_creates_isolated_ticket_pr_space(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, '{"result":{"workspaces":[{"workspace_id":"w9","label":"CBRD-28099"}]}}', ""
+                )
+            if cmd[:3] == ["herdr", "workspace", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspace":{"workspace_id":"w14"},"tab":{"tab_id":"w14:t1"},"root_pane":{"pane_id":"w14:p1"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            res = open_review_in_herdr(
+                self.derived_path,
+                7887,
+                ticket="cbrd-28099",
+                focus=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "workspace_created")
+        self.assertEqual(res["workspace_id"], "w14")
+        self.assertEqual(res["space_label"], "CBRD-28099-pr-7887")
+        self.assertIn(
+            [
+                "herdr",
+                "workspace",
+                "create",
+                "--cwd",
+                os.fspath(self.derived_path),
+                "--label",
+                "CBRD-28099-pr-7887",
+                "--no-focus",
+            ],
+            self.commands,
+        )
+
+    def test_open_review_in_herdr_uses_pr_label_when_unticketed(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, '{"result":{"workspaces":[]}}', "")
+            if cmd[:3] == ["herdr", "workspace", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspace":{"workspace_id":"w16"},"tab":{"tab_id":"w16:t1"},"root_pane":{"pane_id":"w16:p1"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            res = open_review_in_herdr(
+                self.derived_path,
+                9001,
+                ticket=None,
+                focus=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "workspace_created")
+        self.assertEqual(res["space_label"], "PR-9001")
 
 
 def json_str(path: Path) -> str:

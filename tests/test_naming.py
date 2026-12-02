@@ -11,6 +11,7 @@ from cubrid_worktree.naming import (
     normalize_ticket,
     parse_pr_selector,
     parse_target,
+    review_space_label,
 )
 
 
@@ -85,18 +86,24 @@ class NamingTest(unittest.TestCase):
 
         unoccupied = choose_review_target(7887, "[cbrd-27325] Fix heap", lambda _: False)
         self.assertEqual(unoccupied.name, "CBRD-27325")
-        self.assertEqual(unoccupied.space_label, "CBRD-27325")
+        self.assertEqual(unoccupied.space_label, "CBRD-27325-pr-7887")
         self.assertIsNone(unoccupied.tab_label)
 
         occupied = choose_review_target(7887, "[CBRD-27325] Fix heap", lambda name: name == "CBRD-27325")
         self.assertEqual(occupied.name, "CBRD-27325-pr-7887")
-        self.assertEqual(occupied.space_label, "CBRD-27325")
-        self.assertEqual(occupied.tab_label, "pr-7887")
+        self.assertEqual(occupied.space_label, "CBRD-27325-pr-7887")
+        self.assertIsNone(occupied.tab_label)
 
         unticketed = choose_review_target(8123, "Cleanup docs", lambda _: False)
         self.assertEqual(unticketed.name, "PR-8123")
         self.assertIsNone(unticketed.ticket)
         self.assertEqual(unticketed.space_label, "PR-8123")
+
+    def test_review_space_label(self) -> None:
+        self.assertEqual(review_space_label(7887, ticket="cbrd-27325"), "CBRD-27325-pr-7887")
+        self.assertEqual(review_space_label(7887, title="[APIS-1087] Fix crash"), "APIS-1087-pr-7887")
+        self.assertEqual(review_space_label(9001, title="Fix docs"), "PR-9001")
+        self.assertEqual(review_space_label(9001, ticket=None), "PR-9001")
 
     def test_normalize_ticket(self) -> None:
         self.assertEqual(normalize_ticket("cbrd-28099"), "CBRD-28099")

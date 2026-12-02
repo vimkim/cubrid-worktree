@@ -15,6 +15,7 @@ from . import __version__
 from .config import Config, resolve_config
 from .errors import CliError, SelectionCancelled
 from .git_ops import (
+    PR_NUMBER_URL_RE,
     ExactConflict,
     WorktreeRecord,
     add_worktree,
@@ -29,18 +30,20 @@ from .git_ops import (
     local_branch_exists,
     validate_branch_name,
 )
-from .herdr import open_in_herdr
-from .naming import extract_single_ticket, normalize_ticket, parse_target
+from .herdr import open_in_herdr, open_review_in_herdr
+from .naming import extract_single_ticket, normalize_ticket, parse_target, review_space_label
 from .prepare import is_worktree_prepared, run_prepare
 from .review import (
     existing_candidate_numbers,
     load_review_candidates,
+    name_pr,
     review_all,
     review_pr,
     select_candidate_interactive,
 )
 
 PR_NUM_RE = re.compile(r"PR-([1-9][0-9]*)$", re.IGNORECASE)
+TICKET_PR_SUFFIX_RE = re.compile(r"-pr-([1-9][0-9]*)$", re.IGNORECASE)
 LEGACY_NOTICKET_RE = re.compile(r"review-noticket-pr-([1-9][0-9]*)$", re.IGNORECASE)
 
 
@@ -404,12 +407,40 @@ def _resolve_worktree_record(raw_target: str, config: Config, control_dir: Path)
     return matched
 
 
-def _resolve_open_target(raw_target: str, config: Config, control_dir: Path) -> tuple[WorktreeRecord, str, str | None]:
+def _extract_review_pr_number(record: WorktreeRecord) -> int | None:
+    if record.role == "review" and record.pr_url:
+        match = PR_NUMBER_URL_RE.search(record.pr_url)
+        if match:
+            return int(match.group(1))
+    candidates = [record.path.name]
+    if record.branch:
+        candidates.append(record.branch)
+    for candidate in candidates:
+        for pattern in (PR_NUM_RE, LEGACY_NOTICKET_RE, TICKET_PR_SUFFIX_RE):
+            match = pattern.search(candidate) if pattern is TICKET_PR_SUFFIX_RE else pattern.match(candidate)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _resolve_open_target(
+    raw_target: str, config: Config, control_dir: Path
+) -> tuple[WorktreeRecord, str, str | None, int | None]:
     matched = _resolve_worktree_record(raw_target, config, control_dir)
 
     ticket = matched.ticket or extract_single_ticket(matched.path.name) or (
         extract_single_ticket(matched.branch) if matched.branch else None
     )
+    is_review = (
+        matched.role == "review"
+        or PR_NUM_RE.match(matched.path.name) is not None
+        or LEGACY_NOTICKET_RE.match(matched.path.name) is not None
+        or TICKET_PR_SUFFIX_RE.search(matched.path.name) is not None
+    )
+    review_pr_num = _extract_review_pr_number(matched) if is_review else None
+    if review_pr_num is not None:
+        return matched, review_space_label(review_pr_num, ticket=ticket), None, review_pr_num
+
     if ticket:
         space_label = ticket
         if matched.path.name.casefold() == ticket.casefold():
@@ -419,31 +450,43 @@ def _resolve_open_target(raw_target: str, config: Config, control_dir: Path) -> 
         else:
             default_tab_label = matched.path.name
     else:
-        pr_match = PR_NUM_RE.match(matched.path.name) or LEGACY_NOTICKET_RE.match(matched.path.name)
-        if pr_match:
-            space_label = f"PR-{int(pr_match.group(1))}"
-            default_tab_label = None if matched.path.name == space_label else matched.path.name
-        else:
-            space_label = matched.path.name
-            default_tab_label = None
+        space_label = matched.path.name
+        default_tab_label = None
 
-    return matched, space_label, default_tab_label
+    return matched, space_label, default_tab_label, None
 
 
 def handle_open(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> tuple[dict[str, Any], int]:
     control_dir = ensure_control_worktree(config.control_dir, config.parent_dir)
-    record, space_label, default_tab_label = _resolve_open_target(args.target, config, control_dir)
-    tab_label = args.tab_label if args.tab_label is not None else default_tab_label
-    herdr_result = open_in_herdr(
-        record.path,
-        space_label,
-        tab_label=tab_label,
-        focus=not args.no_focus,
-        new_tab=bool(args.new_tab),
-        force=not args.dry_run,
-        dry_run=bool(args.dry_run),
-        env=env,
+    record, space_label, default_tab_label, review_pr_num = _resolve_open_target(
+        args.target, config, control_dir
     )
+    tab_label = args.tab_label if args.tab_label is not None else default_tab_label
+    if review_pr_num is not None:
+        herdr_result = open_review_in_herdr(
+            record.path,
+            review_pr_num,
+            ticket=record.ticket or extract_single_ticket(record.path.name) or (
+                extract_single_ticket(record.branch) if record.branch else None
+            ),
+            tab_label=tab_label,
+            focus=not args.no_focus,
+            new_tab=bool(args.new_tab),
+            force=not args.dry_run,
+            dry_run=bool(args.dry_run),
+            env=env,
+        )
+    else:
+        herdr_result = open_in_herdr(
+            record.path,
+            space_label,
+            tab_label=tab_label,
+            focus=not args.no_focus,
+            new_tab=bool(args.new_tab),
+            force=not args.dry_run,
+            dry_run=bool(args.dry_run),
+            env=env,
+        )
     return {
         "action": "open",
         "name": record.path.name,
@@ -451,9 +494,15 @@ def handle_open(args: argparse.Namespace, config: Config, env: Mapping[str, str]
         "branch": record.branch,
         "ticket": record.ticket,
         "role": record.role,
+        "space_label": space_label,
         "herdr": herdr_result,
         "dry_run": bool(args.dry_run),
     }, 0
+
+
+def handle_name(args: argparse.Namespace, config: Config) -> tuple[dict[str, Any], int]:
+    control_dir = ensure_control_worktree(config.control_dir, config.parent_dir)
+    return name_pr(args.pr, config, control_dir, title=args.title), 0
 
 
 def handle_list(args: argparse.Namespace, config: Config) -> tuple[dict[str, Any], int]:
@@ -512,6 +561,14 @@ def _format_human(data: dict[str, Any]) -> str:
             lines.append(f"{row['name']}\t{branch}\t{row['path']}{suffix}")
         return "\n".join(lines)
 
+    if action == "name":
+        return "\t".join(
+            [
+                str(data.get("ticket") or "-"),
+                str(data.get("name") or ""),
+                str(data.get("space_label") or ""),
+            ]
+        )
     if action == "review-all":
         lines = []
         skipped = data.get("skipped", [])
@@ -563,6 +620,15 @@ def _format_human(data: dict[str, Any]) -> str:
             lines.append(f"Would remove install: {installation['path']}")
         elif installation["status"] == "removed":
             lines.append(f"Removed install: {installation['path']}")
+        return "\n".join(lines)
+
+    if action == "name":
+        lines = [
+            f"PR: {data.get('pr_url') or data.get('pr_number')}",
+            f"Ticket: {data.get('ticket') or '-'}",
+            f"Worktree: {data['name']} ({data['path']})",
+            f"Space: {data['space_label']}",
+        ]
         return "\n".join(lines)
 
     if data.get("message") and not data.get("path"):
@@ -617,6 +683,14 @@ def _format_plain(data: dict[str, Any]) -> str:
                 ]
             )
             for row in data.get("worktrees", [])
+        )
+    if action == "name":
+        return "\t".join(
+            [
+                str(data.get("ticket") or "-"),
+                str(data.get("name") or ""),
+                str(data.get("space_label") or ""),
+            ]
         )
     if action == "review-all":
         return "\n".join(
@@ -710,6 +784,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_path_flags(review_p)
     _add_output_flags(review_p)
 
+    name_p = subparsers.add_parser("name", help="Resolve worktree and Herdr Space names without creating anything")
+    name_p.add_argument("--pr", required=True, help="PR number or GitHub URL")
+    name_p.add_argument("--repo", help="GitHub repository OWNER/REPO (default: CUBRID/cubrid)")
+    name_p.add_argument("--title", help="Optional PR title override (avoids querying GitHub)")
+    _add_common_path_flags(name_p)
+    _add_output_flags(name_p)
+
     open_p = subparsers.add_parser("open", help="Open an existing worktree in its ticket Herdr Space/Tab")
     open_p.add_argument("target", help="Worktree directory name, path, or branch")
     open_p.add_argument("--new-tab", action="store_true", help="Always create a new tab instead of focusing a matching cwd tab")
@@ -795,6 +876,8 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
             data, code = handle_create(args, config, active_env)
         elif args.subcommand == "review":
             data, code = handle_review(args, config, active_env)
+        elif args.subcommand == "name":
+            data, code = handle_name(args, config)
         elif args.subcommand == "open":
             data, code = handle_open(args, config, active_env)
         elif args.subcommand == "list":

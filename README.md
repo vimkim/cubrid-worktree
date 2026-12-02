@@ -35,7 +35,7 @@ Multi-branch CUBRID engineering quickly outgrows ad-hoc `git worktree` commandsâ
 `cubrid-worktree` standardizes the full lifecycle around a single source of truth:
 
 - **Ticket-first worktree naming**: Resolves `~/gh/cb/develop` from any `cwd` and enforces deterministic sibling directories (`CBRD-xxxxx`, `CBRD-xxxxx-<summary>`, `CBRD-xxxxx-pr-<N>`, `PR-<N>`) so humans and agents always know where a branch lives.
-- **Herdr Space/Tab topology**: Maps each ticket to **one Herdr Space** (`CBRD-xxxxx` or `PR-<N>`) and attaches derived experiments, benchmarks, and additional PR checkouts as **Tabs** inside that Space.
+- **Herdr Space/Tab topology**: Maps each ticket's implementation/derived worktrees to **one Herdr Space** (`CBRD-xxxxx`) with Tabs inside that Space, and maps PR code reviews to an isolated `<TICKET>-pr-<N>` Space (or `PR-<N>` when unticketed).
 - **Guarded `delete` with `/proc` inspection**: Scans `/proc` for running `cub_*` processes referencing the worktree or its installation before tearing anything down, preventing accidental deletion under live database servers.
 - **Automatic `cub-workenv` & install cleanup**: Releases `cub-workenv` allocations prior to removal (warning if reset fails), handles linked worktree submodules cleanly without `--force`, and removes `~/.cub/install/<worktree-name>` unless `--keep-install` is passed.
 
@@ -56,9 +56,8 @@ Constraints:
 ## Herdr topology
 
 When running inside Herdr (`HERDR_ENV=1`):
-- Each ticket gets **one Herdr Space** labeled `CBRD-xxxxx` (or `PR-<N>` for unticketed reviews).
-- If that Space does not exist, `cubrid-worktree` creates it via `herdr-next-to-current` (falling back to `herdr workspace create`), and renames the initial tab to `<summary>` when starting with a derived worktree.
-- If that Space already exists, `cubrid-worktree` creates a **new Tab** inside the existing `CBRD-xxxxx` Space with `--cwd` set to the worktree and labeled `<summary>` (or `pr-<N>`).
+- Implementation/derived ticket worktrees share **one Herdr Space** labeled `CBRD-xxxxx` (creating it via `herdr-next-to-current` or `herdr workspace create` if missing, or opening a **new Tab** labeled `<summary>` inside `CBRD-xxxxx`).
+- PR code reviews open in an isolated `<TICKET>-pr-<N>` Space (falling back to `PR-<N>` when unticketed), separate from the ticket's implementation Space.
 
 ## Installation
 
@@ -102,6 +101,9 @@ cubrid-worktree review 7887
 cubrid-worktree review https://github.com/CUBRID/cubrid/pull/7887
 cubrid-worktree review --interactive
 cubrid-worktree review --all
+
+# Read-only naming lookup for a PR (worktree name and Herdr space_label)
+cubrid-worktree name --pr 7887 --json
 ```
 
 ### Open & list worktrees
