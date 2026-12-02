@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import CliError
-from .naming import review_space_label
+from .naming import extract_ticket_from_title, review_space_label
 
 _TICKET_SPACE_RE = re.compile(r"^(?!PR-)[A-Za-z][A-Za-z0-9]*-\d+$", re.IGNORECASE)
 
@@ -51,19 +51,25 @@ def _run_json_cmd(cmd: list[str], *, allowed: tuple[int, ...] = (0,)) -> tuple[i
     return result.returncode, payload
 
 
-def _find_workspace(label: str) -> dict[str, Any] | None:
+def _list_workspaces() -> list[dict[str, Any]]:
     _, data = _run_json_cmd(["herdr", "workspace", "list"])
     workspaces = data.get("result", {}).get("workspaces", [])
     if not isinstance(workspaces, list):
-        return None
+        return []
+    return [ws for ws in workspaces if isinstance(ws, dict)]
+
+
+def _find_workspace(label: str, workspaces: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    if workspaces is None:
+        workspaces = _list_workspaces()
     target = label.casefold()
     for ws in workspaces:
-        if isinstance(ws, dict) and str(ws.get("label", "")).casefold() == target:
+        if str(ws.get("label", "")).casefold() == target:
             return ws
     if _TICKET_SPACE_RE.fullmatch(label):
         pr_pattern = re.compile(rf"^{re.escape(label)}-pr-\d+$", re.IGNORECASE)
         for ws in workspaces:
-            if isinstance(ws, dict) and pr_pattern.fullmatch(str(ws.get("label", ""))):
+            if pr_pattern.fullmatch(str(ws.get("label", ""))):
                 return ws
     return None
 
@@ -152,6 +158,88 @@ def _create_space(
     return workspace_id, tab_id if isinstance(tab_id, str) else None, pane_id if isinstance(pane_id, str) else None
 
 
+def _open_in_existing_workspace(
+    existing_ws: dict[str, Any],
+    target_path: Path,
+    space_label: str,
+    tab_label: str | None,
+    *,
+    focus: bool,
+    new_tab: bool,
+) -> dict[str, Any]:
+    workspace_id = str(existing_ws["workspace_id"])
+    actual_space_label = str(existing_ws.get("label", space_label))
+    if not new_tab:
+        matched_pane = _find_matching_pane(workspace_id, target_path)
+        if matched_pane is not None:
+            tab_id = str(matched_pane["tab_id"])
+            pane_id = str(matched_pane["pane_id"])
+            if focus:
+                _run_json_cmd(["herdr", "tab", "focus", tab_id])
+                _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
+            return {
+                "status": "focused_existing",
+                "workspace_id": workspace_id,
+                "tab_id": tab_id,
+                "pane_id": pane_id,
+                "space_label": actual_space_label,
+                "tab_label": tab_label,
+            }
+
+    effective_tab_label = tab_label or target_path.name
+    cmd = [
+        "herdr",
+        "tab",
+        "create",
+        "--workspace",
+        workspace_id,
+        "--cwd",
+        os.fspath(target_path),
+        "--label",
+        effective_tab_label,
+        "--focus" if focus else "--no-focus",
+    ]
+    _, created = _run_json_cmd(cmd)
+    result = created.get("result", {})
+    tab = result.get("tab", {}) if isinstance(result, dict) else {}
+    pane = result.get("root_pane", {}) if isinstance(result, dict) else {}
+    tab_id = tab.get("tab_id") if isinstance(tab, dict) else None
+    pane_id = pane.get("pane_id") if isinstance(pane, dict) else None
+    if focus:
+        _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
+    return {
+        "status": "tab_created",
+        "workspace_id": workspace_id,
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "space_label": actual_space_label,
+        "tab_label": effective_tab_label,
+    }
+
+
+def _find_legacy_review_workspace(
+    workspaces: list[dict[str, Any]],
+    target_path: Path,
+    pr_number: int,
+    *,
+    ticket: str | None,
+) -> dict[str, Any] | None:
+    legacy_labels = []
+    if ticket:
+        legacy_labels.append(f"{ticket}-pr-{pr_number}".casefold())
+    legacy_labels.append(f"PR-{pr_number}".casefold())
+    for candidate_label in legacy_labels:
+        for ws in workspaces:
+            ws_id = str(ws.get("workspace_id") or "").strip()
+            ws_label = str(ws.get("label") or "").strip()
+            if not ws_id or ws_label.casefold() != candidate_label:
+                continue
+            # Only match a legacy-labelled Space when its pane cwd confirms it owns this review worktree.
+            if _find_matching_pane(ws_id, target_path) is not None:
+                return ws
+    return None
+
+
 def open_in_herdr(
     target_path: Path,
     space_label: str,
@@ -185,54 +273,14 @@ def open_in_herdr(
 
     existing_ws = _find_workspace(space_label)
     if existing_ws is not None:
-        workspace_id = str(existing_ws["workspace_id"])
-        actual_space_label = str(existing_ws.get("label", space_label))
-        if not new_tab:
-            matched_pane = _find_matching_pane(workspace_id, target_path)
-            if matched_pane is not None:
-                tab_id = str(matched_pane["tab_id"])
-                pane_id = str(matched_pane["pane_id"])
-                if focus:
-                    _run_json_cmd(["herdr", "tab", "focus", tab_id])
-                    _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
-                return {
-                    "status": "focused_existing",
-                    "workspace_id": workspace_id,
-                    "tab_id": tab_id,
-                    "pane_id": pane_id,
-                    "space_label": actual_space_label,
-                    "tab_label": tab_label,
-                }
-
-        effective_tab_label = tab_label or target_path.name
-        cmd = [
-            "herdr",
-            "tab",
-            "create",
-            "--workspace",
-            workspace_id,
-            "--cwd",
-            os.fspath(target_path),
-            "--label",
-            effective_tab_label,
-            "--focus" if focus else "--no-focus",
-        ]
-        _, created = _run_json_cmd(cmd)
-        result = created.get("result", {})
-        tab = result.get("tab", {}) if isinstance(result, dict) else {}
-        pane = result.get("root_pane", {}) if isinstance(result, dict) else {}
-        tab_id = tab.get("tab_id") if isinstance(tab, dict) else None
-        pane_id = pane.get("pane_id") if isinstance(pane, dict) else None
-        if focus:
-            _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
-        return {
-            "status": "tab_created",
-            "workspace_id": workspace_id,
-            "tab_id": tab_id,
-            "pane_id": pane_id,
-            "space_label": actual_space_label,
-            "tab_label": effective_tab_label,
-        }
+        return _open_in_existing_workspace(
+            existing_ws,
+            target_path,
+            space_label,
+            tab_label,
+            focus=focus,
+            new_tab=new_tab,
+        )
 
     workspace_id, tab_id, pane_id = _create_space(target_path, space_label, focus=focus)
     if tab_label and tab_id:
@@ -261,15 +309,65 @@ def open_review_in_herdr(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Open a PR review worktree in its dedicated `<TICKET>-pr-<N>` (or `PR-<N>`) Space."""
-    space_label = review_space_label(pr_number, ticket=ticket, title=title)
-    return open_in_herdr(
-        target_path,
-        space_label,
-        tab_label=tab_label,
-        focus=focus,
-        new_tab=new_tab,
-        force=force,
-        dry_run=dry_run,
-        env=env,
-    )
+    """Open a PR review worktree in its dedicated `<TICKET>-pr-<N>-review` (or `PR-<N>-review`) Space."""
+    resolved_ticket: str | None = None
+    if isinstance(ticket, str) and ticket.strip():
+        resolved_ticket = ticket.strip().upper()
+    elif title is not None:
+        resolved_ticket = extract_ticket_from_title(title)
+
+    space_label = review_space_label(pr_number, ticket=resolved_ticket, title=title)
+    active_env = os.environ if env is None else env
+    if active_env.get("HERDR_ENV") != "1" or dry_run:
+        return open_in_herdr(
+            target_path,
+            space_label,
+            tab_label=tab_label,
+            focus=focus,
+            new_tab=new_tab,
+            force=force,
+            dry_run=dry_run,
+            env=env,
+        )
+
+    workspaces = _list_workspaces()
+    existing_ws = _find_workspace(space_label, workspaces=workspaces)
+    if existing_ws is None:
+        legacy_ws = _find_legacy_review_workspace(
+            workspaces,
+            target_path,
+            pr_number,
+            ticket=resolved_ticket,
+        )
+        if legacy_ws is not None:
+            ws_id = str(legacy_ws["workspace_id"])
+            updated_ws = dict(legacy_ws)
+            try:
+                _run_json_cmd(["herdr", "workspace", "rename", ws_id, space_label])
+                updated_ws["label"] = space_label
+            except CliError:
+                pass
+            existing_ws = updated_ws
+
+    if existing_ws is not None:
+        return _open_in_existing_workspace(
+            existing_ws,
+            target_path,
+            space_label,
+            tab_label,
+            focus=focus,
+            new_tab=new_tab,
+        )
+
+    workspace_id, tab_id, pane_id = _create_space(target_path, space_label, focus=focus)
+    if tab_label and tab_id:
+        _run_json_cmd(["herdr", "tab", "rename", tab_id, tab_label])
+
+    return {
+        "status": "workspace_created",
+        "workspace_id": workspace_id,
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "space_label": space_label,
+        "tab_label": tab_label,
+    }

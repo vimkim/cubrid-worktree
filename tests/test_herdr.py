@@ -308,7 +308,7 @@ class HerdrPlacementTest(unittest.TestCase):
 
         self.assertEqual(res["status"], "workspace_created")
         self.assertEqual(res["workspace_id"], "w14")
-        self.assertEqual(res["space_label"], "CBRD-28099-pr-7887")
+        self.assertEqual(res["space_label"], "CBRD-28099-pr-7887-review")
         self.assertIn(
             [
                 "herdr",
@@ -317,7 +317,7 @@ class HerdrPlacementTest(unittest.TestCase):
                 "--cwd",
                 os.fspath(self.derived_path),
                 "--label",
-                "CBRD-28099-pr-7887",
+                "CBRD-28099-pr-7887-review",
                 "--no-focus",
             ],
             self.commands,
@@ -350,7 +350,96 @@ class HerdrPlacementTest(unittest.TestCase):
             )
 
         self.assertEqual(res["status"], "workspace_created")
-        self.assertEqual(res["space_label"], "PR-9001")
+        self.assertEqual(res["space_label"], "PR-9001-review")
+
+    def test_open_in_herdr_does_not_reuse_review_suffixed_space(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"w17","label":"CBRD-28099-pr-8843-review"}]}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "workspace", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspace":{"workspace_id":"w18"},"tab":{"tab_id":"w18:t1"},"root_pane":{"pane_id":"w18:p1"}}}',
+                    "",
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            res = open_in_herdr(
+                self.primary_path,
+                "CBRD-28099",
+                focus=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "workspace_created")
+        self.assertEqual(res["workspace_id"], "w18")
+        self.assertEqual(res["space_label"], "CBRD-28099")
+
+    def test_open_review_reuses_and_renames_legacy_only_when_cwd_matches(self) -> None:
+        review_path = self.root / "CBRD-28099-pr-7887"
+        review_path.mkdir()
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.commands.append(list(cmd))
+            if cmd[:3] == ["herdr", "workspace", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    '{"result":{"workspaces":[{"workspace_id":"wImpl","label":"CBRD-28099-pr-7887"},{"workspace_id":"wRev","label":"CBRD-28099-pr-7887"}]}}',
+                    "",
+                )
+            if cmd[:5] == ["herdr", "pane", "list", "--workspace", "wImpl"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    f'{{"result":{{"panes":[{{"pane_id":"wImpl:p1","tab_id":"wImpl:t1","cwd":{json_str(self.primary_path)}}}]}}}}',
+                    "",
+                )
+            if cmd[:5] == ["herdr", "pane", "list", "--workspace", "wRev"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    f'{{"result":{{"panes":[{{"pane_id":"wRev:p1","tab_id":"wRev:t1","cwd":{json_str(review_path)}}}]}}}}',
+                    "",
+                )
+            if cmd[:3] == ["herdr", "workspace", "rename"]:
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            if cmd[:3] in (["herdr", "tab", "focus"], ["herdr", "workspace", "focus"]):
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            res = open_review_in_herdr(
+                review_path,
+                7887,
+                ticket="CBRD-28099",
+                focus=True,
+                new_tab=False,
+                env={"HERDR_ENV": "1"},
+            )
+
+        self.assertEqual(res["status"], "focused_existing")
+        self.assertEqual(res["workspace_id"], "wRev")
+        self.assertEqual(res["space_label"], "CBRD-28099-pr-7887-review")
+        self.assertIn(
+            ["herdr", "workspace", "rename", "wRev", "CBRD-28099-pr-7887-review"],
+            self.commands,
+        )
+        self.assertNotIn(
+            ["herdr", "workspace", "rename", "wImpl", "CBRD-28099-pr-7887-review"],
+            self.commands,
+        )
 
 
 def json_str(path: Path) -> str:

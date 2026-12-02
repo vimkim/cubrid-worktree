@@ -143,7 +143,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "CBRD-27325")
-        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
         self.assertEqual(data["branch"], "CBRD-27325")
         self.assertEqual(data["role"], "review")
         self.assertEqual(self.branches["CBRD-27325"]["cubrid-role"], "review")
@@ -164,7 +164,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "CBRD-27325-pr-7887")
-        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
         self.assertEqual(data["branch"], "CBRD-27325-pr-7887")
         self.assertEqual(data["role"], "review")
 
@@ -174,7 +174,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         data = json.loads(stdout)["data"]
         self.assertEqual(data["name"], "PR-9001")
-        self.assertEqual(data["space_label"], "PR-9001")
+        self.assertEqual(data["space_label"], "PR-9001-review")
         self.assertIsNone(data["ticket"])
 
     def test_interactive_detects_legacy_existing_review_and_reuses_when_requested(self) -> None:
@@ -196,7 +196,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         data_reuse = json.loads(stdout_reuse)["data"]
         self.assertTrue(data_reuse["reused"])
         self.assertEqual(data_reuse["name"], "review-CBRD-27325-pr-7887")
-        self.assertEqual(data_reuse["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data_reuse["space_label"], "CBRD-27325-pr-7887-review")
 
     def test_review_all_continues_on_failure_and_skips_existing(self) -> None:
         self.pr_titles[7888] = "[CBRD-28888] Another fix"
@@ -273,8 +273,8 @@ class ReviewWorkflowTest(unittest.TestCase):
             code = main(["review", "7887", "--no-prepare", "--json"], env=env)
         self.assertEqual(code, 0, stderr.getvalue())
         data = json.loads(stdout.getvalue())["data"]
-        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
-        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
+        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887-review")
         self.assertIn(
             [
                 "herdr",
@@ -283,7 +283,7 @@ class ReviewWorkflowTest(unittest.TestCase):
                 "--cwd",
                 os.fspath(self.parent / "CBRD-27325"),
                 "--label",
-                "CBRD-27325-pr-7887",
+                "CBRD-27325-pr-7887-review",
                 "--focus",
             ],
             herdr_cmds,
@@ -296,12 +296,12 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(data1["action"], "name")
         self.assertEqual(data1["ticket"], "CBRD-27325")
         self.assertEqual(data1["name"], "CBRD-27325")
-        self.assertEqual(data1["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data1["space_label"], "CBRD-27325-pr-7887-review")
         self.assertFalse(data1["existing"])
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "checkout"] for cmd, _ in self.calls))
         self.assertFalse(any(cmd[:3] == ["git", "config", "--local"] and "--replace-all" in cmd for cmd, _ in self.calls))
 
-        # Occupied ticket dir -> name resolves CBRD-27325-pr-7887 for both worktree and space_label.
+        # Occupied ticket dir -> name resolves CBRD-27325-pr-7887 for worktree and CBRD-27325-pr-7887-review for space_label.
         occupied = self.parent / "CBRD-27325"
         occupied.mkdir()
         self.registered_paths.append(occupied)
@@ -310,22 +310,22 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code2, 0, err2)
         data2 = json.loads(out2)["data"]
         self.assertEqual(data2["name"], "CBRD-27325-pr-7887")
-        self.assertEqual(data2["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data2["space_label"], "CBRD-27325-pr-7887-review")
         self.assertFalse(data2["existing"])
 
         # --plain output
         code_plain, out_plain, err_plain = self._run_cli("name", "--pr", "7887", "--plain")
         self.assertEqual(code_plain, 0, err_plain)
-        self.assertEqual(out_plain.strip(), "CBRD-27325\tCBRD-27325-pr-7887\tCBRD-27325-pr-7887")
+        self.assertEqual(out_plain.strip(), "CBRD-27325\tCBRD-27325-pr-7887\tCBRD-27325-pr-7887-review")
 
-        # Unticketed PR -> PR-<N>
+        # Unticketed PR -> PR-<N> worktree and PR-<N>-review Space
         self.pr_titles[9001] = "Fix typo in docs"
         code3, out3, err3 = self._run_cli("name", "--pr", "9001", "--json")
         self.assertEqual(code3, 0, err3)
         data3 = json.loads(out3)["data"]
         self.assertIsNone(data3["ticket"])
         self.assertEqual(data3["name"], "PR-9001")
-        self.assertEqual(data3["space_label"], "PR-9001")
+        self.assertEqual(data3["space_label"], "PR-9001-review")
 
         # --title bypasses gh pr view
         self.calls.clear()
@@ -335,7 +335,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(code4, 0, err4)
         data4 = json.loads(out4)["data"]
         self.assertEqual(data4["ticket"], "CBRD-29000")
-        self.assertEqual(data4["space_label"], "CBRD-29000-pr-8888")
+        self.assertEqual(data4["space_label"], "CBRD-29000-pr-8888-review")
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "view"] for cmd, _ in self.calls))
 
         # Existing review worktree reports existing=True
@@ -352,7 +352,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         data5 = json.loads(out5)["data"]
         self.assertTrue(data5["existing"])
         self.assertEqual(data5["name"], "CBRD-27325-pr-7887")
-        self.assertEqual(data5["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data5["space_label"], "CBRD-27325-pr-7887-review")
 
     def test_open_review_worktree_uses_review_space_label(self) -> None:
         rev_path = self.parent / "CBRD-27325"
@@ -375,8 +375,8 @@ class ReviewWorkflowTest(unittest.TestCase):
             code = main(["open", "CBRD-27325", "--dry-run", "--json"], env=env)
         self.assertEqual(code, 0, stderr.getvalue())
         data = json.loads(stdout.getvalue())["data"]
-        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887")
-        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887")
+        self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
+        self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887-review")
 
 
 if __name__ == "__main__":
