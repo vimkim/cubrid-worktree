@@ -47,6 +47,13 @@ class WorktreeRecord:
         return payload
 
 
+@dataclass(frozen=True)
+class ExactConflict:
+    kind: str
+    message: str
+    worktree: WorktreeRecord | None = None
+
+
 def run_git(
     args: list[str],
     *,
@@ -219,21 +226,61 @@ def is_target_occupied(
     return local_branch_exists(control_dir, name)
 
 
+def find_exact_conflict(
+    control_dir: Path,
+    target_path: Path,
+    branch: str,
+    worktrees: list[WorktreeRecord] | None = None,
+) -> ExactConflict | None:
+    resolved_target = target_path.resolve()
+    records = list_worktrees(control_dir) if worktrees is None else worktrees
+    by_path = next((r for r in records if r.path == resolved_target), None)
+    if by_path is not None:
+        if not os.path.lexists(target_path):
+            return ExactConflict(
+                "prunable_worktree",
+                f"worktree path is registered but missing on disk: {target_path}",
+                by_path,
+            )
+        if by_path.branch and by_path.branch != branch:
+            return ExactConflict(
+                "registered_worktree_branch_mismatch",
+                f"worktree path already exists on branch '{by_path.branch}': {target_path}",
+                by_path,
+            )
+        return ExactConflict(
+            "registered_worktree",
+            f"worktree path already exists: {target_path}",
+            by_path,
+        )
+    if os.path.lexists(target_path):
+        return ExactConflict(
+            "unregistered_path",
+            f"path already exists and is not a registered worktree: {target_path}",
+        )
+    by_branch = next((r for r in records if r.branch == branch), None)
+    if by_branch is not None:
+        return ExactConflict(
+            "branch_checked_out",
+            f"local branch '{branch}' is already checked out at: {by_branch.path}",
+            by_branch,
+        )
+    if local_branch_exists(control_dir, branch):
+        return ExactConflict(
+            "local_branch",
+            f"local branch already exists: {branch}",
+        )
+    return None
+
+
 def exact_conflict_error(
     control_dir: Path,
     target_path: Path,
     branch: str,
     worktrees: list[WorktreeRecord] | None = None,
 ) -> str | None:
-    if os.path.lexists(target_path):
-        return f"worktree path already exists: {target_path}"
-    resolved_target = target_path.resolve()
-    records = list_worktrees(control_dir) if worktrees is None else worktrees
-    if any(record.path == resolved_target for record in records):
-        return f"worktree path is already registered: {target_path}"
-    if local_branch_exists(control_dir, branch):
-        return f"local branch already exists: {branch}"
-    return None
+    conflict = find_exact_conflict(control_dir, target_path, branch, worktrees)
+    return conflict.message if conflict is not None else None
 
 
 def find_ticket_siblings(
@@ -328,6 +375,18 @@ def fetch_base_if_remote(control_dir: Path, base_ref: str) -> dict[str, Any]:
     return {"status": "fetched", "remote": remote, "branch": branch, "ref": base_ref}
 
 
+def get_branch_role(control_dir: Path, branch: str) -> str | None:
+    result = run_git(
+        ["config", "--local", "--get", f"branch.{branch}.cubrid-role"],
+        cwd=control_dir,
+        allowed=(0, 1),
+    )
+    if result.returncode != 0:
+        return None
+    role = result.stdout.strip()
+    return role or None
+
+
 def set_branch_role(control_dir: Path, branch: str, role: str) -> None:
     run_git(["config", "--local", "--replace-all", f"branch.{branch}.cubrid-role", role], cwd=control_dir)
 
@@ -342,6 +401,18 @@ def add_worktree(control_dir: Path, target_path: Path, branch: str, base_ref: st
         cwd=control_dir,
     )
     set_branch_role(control_dir, branch, "implement")
+
+
+def add_worktree_existing_branch(control_dir: Path, target_path: Path, branch: str) -> str:
+    run_git(
+        ["worktree", "add", os.fspath(target_path), branch],
+        cwd=control_dir,
+    )
+    existing_role = get_branch_role(control_dir, branch)
+    if existing_role:
+        return existing_role
+    set_branch_role(control_dir, branch, "implement")
+    return "implement"
 
 
 def _is_strictly_inside(path: Path, root: Path) -> bool:

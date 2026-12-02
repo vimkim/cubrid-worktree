@@ -57,7 +57,7 @@ Use the result to decide whether to reuse an existing worktree (`open` or `--reu
   cubrid-worktree create CBRD-NNNNN-bench --base origin/develop --json
   ```
 
-  Add `--no-fetch`, `--no-prepare`, `--no-herdr`, `--no-focus`, or `--reuse` when needed.
+  Add `--no-fetch`, `--no-prepare`, `--no-herdr`, `--no-focus`, `--reuse`, or `--existing-branch` (to attach a local branch not checked out in any worktree) when needed.
 
 - **PR code review**:
 

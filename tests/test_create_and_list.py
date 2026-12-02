@@ -171,6 +171,138 @@ class CreateAndListTest(unittest.TestCase):
         self.assertEqual(code_plain, 0)
         self.assertIn("CBRD-123\tCBRD-123\timplement\t", plain_out)
 
+    def _create_orphan_branch(self, branch: str, filename: str = "LOCAL.txt", content: str = "existing\n") -> str:
+        tmp_wt = self.parent / f".tmp-{branch}"
+        self._git(self.control, "worktree", "add", "-b", branch, tmp_wt, "HEAD")
+        (tmp_wt / filename).write_text(content)
+        self._git(tmp_wt, "add", filename)
+        self._git(tmp_wt, "commit", "-m", f"commit on {branch}")
+        commit_sha = self._git(tmp_wt, "rev-parse", "HEAD")
+        self._git(self.control, "worktree", "remove", os.fspath(tmp_wt))
+        return commit_sha
+
+    def test_orphan_local_branch_conflict_fix_and_reuse_mismatch(self) -> None:
+        self._create_orphan_branch("CBRD-28271")
+
+        code, stdout, stderr = self._run_cli("create", "CBRD-28271", "--no-prepare", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        err = json.loads(stderr)["error"]
+        self.assertEqual(err["code"], "ALREADY_EXISTS")
+        self.assertIn("--existing-branch", err["fix"])
+        self.assertIn("git branch -D CBRD-28271", err["fix"])
+        self.assertNotIn("--reuse", err["fix"])
+        self.assertNotIn("cubrid-worktree open", err["fix"])
+
+        code_reuse, _, stderr_reuse = self._run_cli("create", "CBRD-28271", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code_reuse, 1)
+        err_reuse = json.loads(stderr_reuse)["error"]
+        self.assertEqual(err_reuse["code"], "REUSE_MISMATCH")
+        self.assertIn("--existing-branch", err_reuse["fix"])
+
+    def test_existing_branch_validation_and_missing_branch(self) -> None:
+        code_base, _, stderr_base = self._run_cli(
+            "create", "CBRD-28271", "--existing-branch", "--base", "origin/develop", "--json"
+        )
+        self.assertEqual(code_base, 2)
+        self.assertEqual(json.loads(stderr_base)["error"]["code"], "INVALID_USAGE")
+
+        code_missing, _, stderr_missing = self._run_cli(
+            "create", "CBRD-28271", "--existing-branch", "--no-prepare", "--json"
+        )
+        self.assertEqual(code_missing, 1)
+        self.assertEqual(json.loads(stderr_missing)["error"]["code"], "BRANCH_NOT_FOUND")
+
+    def test_existing_branch_dry_run_and_attach_preserves_commit_and_role(self) -> None:
+        sha_impl = self._create_orphan_branch("CBRD-28271", content="kept-impl\n")
+
+        code_dry, out_dry, err_dry = self._run_cli(
+            "create", "CBRD-28271", "--existing-branch", "--dry-run", "--no-prepare", "--json"
+        )
+        self.assertEqual(code_dry, 0, err_dry)
+        dry_data = json.loads(out_dry)["data"]
+        self.assertTrue(dry_data["existing_branch"])
+        self.assertIsNone(dry_data["base"])
+        self.assertEqual(dry_data["fetch"], {"status": "skipped", "reason": "existing branch"})
+        self.assertFalse((self.parent / "CBRD-28271").exists())
+
+        code, out, err = self._run_cli(
+            "create", "CBRD-28271", "--existing-branch", "--no-prepare", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertTrue(data["created"])
+        self.assertFalse(data["reused"])
+        self.assertTrue(data["existing_branch"])
+        self.assertIsNone(data["base"])
+        self.assertEqual(data["role"], "implement")
+        wt = self.parent / "CBRD-28271"
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), sha_impl)
+        self.assertEqual((wt / "LOCAL.txt").read_text(), "kept-impl\n")
+        self.assertEqual(
+            self._git(self.control, "config", "--local", "--get", "branch.CBRD-28271.cubrid-role"),
+            "implement",
+        )
+
+        # Preserve existing non-implement role such as 'review'.
+        self._create_orphan_branch("CBRD-28272", content="kept-review\n")
+        self._git(self.control, "config", "--local", "--replace-all", "branch.CBRD-28272.cubrid-role", "review")
+        code_rev, out_rev, err_rev = self._run_cli(
+            "create", "CBRD-28272", "--existing-branch", "--no-prepare", "--json"
+        )
+        self.assertEqual(code_rev, 0, err_rev)
+        rev_data = json.loads(out_rev)["data"]
+        self.assertEqual(rev_data["role"], "review")
+        self.assertEqual(
+            self._git(self.control, "config", "--local", "--get", "branch.CBRD-28272.cubrid-role"),
+            "review",
+        )
+
+    def test_conflict_fix_guidance_by_kind(self) -> None:
+        # 1. Unregistered directory at target path
+        unreg = self.parent / "CBRD-30001"
+        unreg.mkdir()
+        code1, _, stderr1 = self._run_cli("create", "CBRD-30001", "--no-prepare", "--json")
+        self.assertEqual(code1, 1)
+        fix1 = json.loads(stderr1)["error"]["fix"]
+        self.assertNotIn("--reuse", fix1)
+        self.assertNotIn("open", fix1)
+
+        # 2. Registered worktree on a different branch
+        self._run_cli("create", "CBRD-30002", "--branch", "custom-branch", "--no-prepare")
+        code2, _, stderr2 = self._run_cli("create", "CBRD-30002", "--no-prepare", "--json")
+        self.assertEqual(code2, 1)
+        fix2 = json.loads(stderr2)["error"]["fix"]
+        self.assertIn("cubrid-worktree open CBRD-30002", fix2)
+        self.assertIn("--branch custom-branch --reuse", fix2)
+        self.assertIn("--summary", fix2)
+
+        # 3. Local branch already checked out in another worktree
+        self._run_cli("create", "CBRD-30003-a", "--branch", "shared-branch", "--no-prepare")
+        code3, _, stderr3 = self._run_cli(
+            "create", "CBRD-30003-b", "--branch", "shared-branch", "--no-prepare", "--json"
+        )
+        self.assertEqual(code3, 1)
+        fix3 = json.loads(stderr3)["error"]["fix"]
+        self.assertIn("cubrid-worktree open CBRD-30003-a", fix3)
+        self.assertNotIn("--reuse", fix3)
+        self.assertNotIn("--existing-branch", fix3)
+
+        # 4. Prunable worktree (missing directory still registered in git)
+        self._run_cli("create", "CBRD-30004", "--no-prepare")
+        shutil.rmtree(self.parent / "CBRD-30004")
+        code4, _, stderr4 = self._run_cli("create", "CBRD-30004", "--no-prepare", "--json")
+        self.assertEqual(code4, 1)
+        err4 = json.loads(stderr4)["error"]
+        self.assertEqual(err4["code"], "ALREADY_EXISTS")
+        self.assertIn("git worktree prune", err4["fix"])
+
+        code4_reuse, _, stderr4_reuse = self._run_cli("create", "CBRD-30004", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code4_reuse, 1)
+        err4_reuse = json.loads(stderr4_reuse)["error"]
+        self.assertEqual(err4_reuse["code"], "REUSE_MISMATCH")
+        self.assertIn("git worktree prune", err4_reuse["fix"])
+
 
 if __name__ == "__main__":
     unittest.main()

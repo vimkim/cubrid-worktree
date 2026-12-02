@@ -15,13 +15,16 @@ from . import __version__
 from .config import Config, resolve_config
 from .errors import CliError, SelectionCancelled
 from .git_ops import (
+    ExactConflict,
     WorktreeRecord,
     add_worktree,
+    add_worktree_existing_branch,
     delete_worktree,
     ensure_control_worktree,
-    exact_conflict_error,
     fetch_base_if_remote,
+    find_exact_conflict,
     find_ticket_siblings,
+    get_branch_role,
     list_worktrees,
     local_branch_exists,
     validate_branch_name,
@@ -70,6 +73,12 @@ def _resolve_existing_for_reuse(
             f"Cannot reuse '{target_path}': branch '{branch}' exists or path is not a registered worktree.",
             fix="Inspect `cubrid-worktree list` and `git status`, or choose another summary.",
         )
+    if not os.path.lexists(target_path):
+        raise CliError(
+            "REUSE_MISMATCH",
+            f"Cannot reuse '{target_path}': registered worktree directory is missing on disk.",
+            fix="Run 'git worktree prune' in the control checkout and retry.",
+        )
     if by_path.branch and by_path.branch != branch:
         raise CliError(
             "REUSE_MISMATCH",
@@ -79,7 +88,52 @@ def _resolve_existing_for_reuse(
     return by_path
 
 
+def _local_branch_fix(target_name: str, branch: str) -> str:
+    branch_flag = f" --branch {branch}" if branch != target_name else ""
+    return (
+        f"Attach it with: cubrid-worktree create {target_name}{branch_flag} --existing-branch, "
+        f"delete it with: git branch -D {branch}, or choose another --summary."
+    )
+
+
+def _create_conflict_error(
+    target_name: str,
+    target_path: Path,
+    branch: str,
+    conflict: ExactConflict,
+) -> CliError:
+    if conflict.kind == "registered_worktree":
+        fix = f"Pass --reuse or open it with: cubrid-worktree open {target_name}"
+    elif conflict.kind == "registered_worktree_branch_mismatch":
+        actual = conflict.worktree.branch if conflict.worktree and conflict.worktree.branch else "detached"
+        fix = (
+            f"Open it with: cubrid-worktree open {target_name}, "
+            f"pass --branch {actual} --reuse, or choose another --summary."
+        )
+    elif conflict.kind == "prunable_worktree":
+        fix = "Run 'git worktree prune' in the control checkout and retry."
+    elif conflict.kind == "unregistered_path":
+        fix = f"Remove or move '{target_path}', or choose another --summary."
+    elif conflict.kind == "branch_checked_out":
+        other = conflict.worktree.name if conflict.worktree is not None else branch
+        fix = f"Open the existing worktree with: cubrid-worktree open {other}, or choose a different --branch or --summary."
+    elif conflict.kind == "local_branch":
+        fix = _local_branch_fix(target_name, branch)
+    else:
+        fix = f"Inspect existing worktrees with `cubrid-worktree list` or choose another --summary."
+    return CliError("ALREADY_EXISTS", f"Cannot create worktree '{target_name}': {conflict.message}", fix=fix)
+
+
 def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> tuple[dict[str, Any], int]:
+    if args.existing_branch and args.base is not None:
+        raise CliError(
+            "INVALID_USAGE",
+            "--existing-branch cannot be combined with --base.",
+            fix="Omit --base when attaching an existing local branch, or omit --existing-branch to create a new branch.",
+            exit_code=2,
+        )
+
+    base_ref: str | None = None if args.existing_branch else (args.base or "origin/develop")
     control_dir = ensure_control_worktree(config.control_dir, config.parent_dir)
     target = parse_target(args.target, summary=args.summary)
     branch = args.branch or target.name
@@ -89,9 +143,9 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
     worktrees = list_worktrees(control_dir)
     siblings = find_ticket_siblings(worktrees, config.parent_dir, target.ticket, exclude_path=target_path)
 
-    conflict = exact_conflict_error(control_dir, target_path, branch, worktrees)
+    conflict = find_exact_conflict(control_dir, target_path, branch, worktrees)
     if conflict is not None:
-        if args.reuse:
+        if args.reuse and conflict.kind != "local_branch":
             existing = _resolve_existing_for_reuse(worktrees, target_path, branch)
             _note_siblings(siblings, quiet=args.quiet or args.json)
             prep_result = (
@@ -117,11 +171,12 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
                 "action": "create",
                 "created": False,
                 "reused": True,
+                "existing_branch": False,
                 "name": target.name,
                 "ticket": target.ticket,
                 "summary": target.summary,
                 "branch": existing.branch or branch,
-                "base": args.base,
+                "base": base_ref,
                 "role": existing.role or "implement",
                 "path": os.fspath(existing.path),
                 "siblings": siblings,
@@ -130,20 +185,37 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
                 "herdr": herdr_result,
                 "dry_run": bool(args.dry_run),
             }, 0
+        if args.existing_branch and conflict.kind == "local_branch":
+            pass
+        elif args.reuse:
+            raise CliError(
+                "REUSE_MISMATCH",
+                f"Cannot reuse '{target_path}': local branch '{branch}' exists without a registered worktree.",
+                fix=_local_branch_fix(target.name, branch),
+            )
+        else:
+            raise _create_conflict_error(target.name, target_path, branch, conflict)
+    elif args.existing_branch:
         raise CliError(
-            "ALREADY_EXISTS",
-            f"Cannot create worktree '{target.name}': {conflict}",
-            fix=f"Pass --reuse or open it with: cubrid-worktree open {target.name}",
+            "BRANCH_NOT_FOUND",
+            f"Cannot attach branch '{branch}': local branch does not exist.",
+            fix=f"Omit --existing-branch to create a new branch: cubrid-worktree create {target.name}",
         )
 
     _note_siblings(siblings, quiet=args.quiet or args.json)
 
     if args.dry_run:
-        fetch_result = (
-            {"status": "skipped", "reason": "disabled"}
-            if args.no_fetch
-            else {"status": "dry_run", "ref": args.base}
-        )
+        if args.existing_branch:
+            fetch_result = {"status": "skipped", "reason": "existing branch"}
+            role = get_branch_role(control_dir, branch) or "implement"
+        else:
+            assert base_ref is not None
+            fetch_result = (
+                {"status": "skipped", "reason": "disabled"}
+                if args.no_fetch
+                else {"status": "dry_run", "ref": base_ref}
+            )
+            role = "implement"
         prep_result = (
             {"status": "skipped", "reason": "disabled"}
             if args.no_prepare
@@ -167,12 +239,13 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
             "action": "create",
             "created": False,
             "reused": False,
+            "existing_branch": bool(args.existing_branch),
             "name": target.name,
             "ticket": target.ticket,
             "summary": target.summary,
             "branch": branch,
-            "base": args.base,
-            "role": "implement",
+            "base": base_ref,
+            "role": role,
             "path": os.fspath(target_path),
             "siblings": siblings,
             "fetch": fetch_result,
@@ -181,12 +254,18 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
             "dry_run": True,
         }, 0
 
-    fetch_result = (
-        {"status": "skipped", "reason": "disabled"}
-        if args.no_fetch
-        else fetch_base_if_remote(control_dir, args.base)
-    )
-    add_worktree(control_dir, target_path, branch, args.base)
+    if args.existing_branch:
+        fetch_result = {"status": "skipped", "reason": "existing branch"}
+        role = add_worktree_existing_branch(control_dir, target_path, branch)
+    else:
+        assert base_ref is not None
+        fetch_result = (
+            {"status": "skipped", "reason": "disabled"}
+            if args.no_fetch
+            else fetch_base_if_remote(control_dir, base_ref)
+        )
+        add_worktree(control_dir, target_path, branch, base_ref)
+        role = "implement"
     prep_result = (
         {"status": "skipped", "reason": "disabled"}
         if args.no_prepare
@@ -210,12 +289,13 @@ def handle_create(args: argparse.Namespace, config: Config, env: Mapping[str, st
         "action": "create",
         "created": True,
         "reused": False,
+        "existing_branch": bool(args.existing_branch),
         "name": target.name,
         "ticket": target.ticket,
         "summary": target.summary,
         "branch": branch,
-        "base": args.base,
-        "role": "implement",
+        "base": base_ref,
+        "role": role,
         "path": os.fspath(target_path),
         "siblings": siblings,
         "fetch": fetch_result,
@@ -601,8 +681,13 @@ def build_parser() -> argparse.ArgumentParser:
     create_p = subparsers.add_parser("create", help="Create a primary or summary-scoped CUBRID worktree")
     create_p.add_argument("target", help="Ticket (CBRD-28099) or summary name (CBRD-28099-bench)")
     create_p.add_argument("--summary", help="Optional summary suffix when target is a bare ticket")
-    create_p.add_argument("--base", default="origin/develop", help="Base ref for the new branch (default: origin/develop)")
+    create_p.add_argument("--base", default=None, help="Base ref for the new branch (default: origin/develop)")
     create_p.add_argument("--branch", help="Explicit branch name (default: worktree name)")
+    create_p.add_argument(
+        "--existing-branch",
+        action="store_true",
+        help="Attach an existing local branch that is not checked out in any worktree",
+    )
     create_p.add_argument("--no-fetch", action="store_true", help="Skip fetching remote base ref before branch creation")
     create_p.add_argument("--no-prepare", action="store_true", help="Skip running prepare-build")
     create_p.add_argument("--prepare-justfile", help="Path to justfile containing prepare-build")

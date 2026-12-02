@@ -89,6 +89,9 @@ cubrid-worktree create CBRD-28099
 # Non-PR benchmark/test/experiment worktree (works with or without CBRD-28099)
 cubrid-worktree create CBRD-28099-bench
 cubrid-worktree create CBRD-28099 --summary 11.4 --base origin/release/11.4
+
+# Attach an existing local branch that is not checked out in any worktree
+cubrid-worktree create CBRD-28099 --existing-branch
 ```
 
 ### PR review checkouts
