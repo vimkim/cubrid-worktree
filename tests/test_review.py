@@ -5,14 +5,19 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from cubrid_worktree.cli import main
+from cubrid_worktree.config import resolve_config
+from cubrid_worktree.git_ops import set_branch_role
+from cubrid_worktree.review import review_pr
 
 
 class ReviewWorkflowTest(unittest.TestCase):
@@ -23,6 +28,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.parent = self.root / "cb"
         self.control = self.parent / "develop"
         self.control.mkdir(parents=True)
+        (self.control / ".git").mkdir()
         self.justfile = self.root / "personal.just"
         self.justfile.write_text("prepare-build:\n\t@true\n")
 
@@ -66,6 +72,17 @@ class ReviewWorkflowTest(unittest.TestCase):
 
         if command[:3] == ["git", "rev-parse", "--show-toplevel"]:
             return subprocess.CompletedProcess(command, 0, f"{self.control}\n", "")
+        if command[:4] == ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]:
+            return subprocess.CompletedProcess(command, 0, f"{self.control / '.git'}\n", "")
+        if command[:3] == ["git", "worktree", "remove"]:
+            target = Path(command[-1])
+            shutil.rmtree(target, ignore_errors=True)
+            resolved = target.resolve()
+            self.registered_paths = [p for p in self.registered_paths if p.resolve() != resolved]
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "branch", "-D"]:
+            self.branches.pop(command[3], None)
+            return subprocess.CompletedProcess(command, 0, "", "")
         if command[:4] == ["git", "worktree", "list", "--porcelain"]:
             chunks = []
             for wt_path in self.registered_paths:
@@ -405,6 +422,251 @@ class ReviewWorkflowTest(unittest.TestCase):
         data = json.loads(stdout.getvalue())["data"]
         self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
         self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887-review")
+
+    def test_review_retries_config_lock_error_after_cleaning_partial_worktree(self) -> None:
+        checkout_attempts = 0
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal checkout_attempts
+            if command[:3] == ["gh", "pr", "checkout"]:
+                self.calls.append((list(command), Path(os.fspath(kwargs.get("cwd") or self.control))))
+                checkout_attempts += 1
+                target = Path(command[command.index("--worktree") + 1])
+                branch = command[command.index("--branch") + 1]
+                target.mkdir(parents=True, exist_ok=True)
+                if target not in self.registered_paths:
+                    self.registered_paths.append(target)
+                self.branches.setdefault(branch, {})["path"] = os.fspath(target)
+                if checkout_attempts == 1:
+                    return subprocess.CompletedProcess(
+                        command,
+                        255,
+                        "",
+                        "error: could not lock config file /tmp/repo/.git/config: File exists",
+                    )
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return self._subprocess_run(command, **kwargs)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("cubrid_worktree.review.time.sleep") as mock_sleep,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(["review", "7887", "--no-prepare", "--json"], env=self._env())
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(checkout_attempts, 2)
+        mock_sleep.assert_called_once()
+        data = json.loads(stdout.getvalue())["data"]
+        self.assertEqual(data["name"], "CBRD-27325")
+        self.assertEqual(data["branch"], "CBRD-27325")
+        self.assertEqual(self.branches["CBRD-27325"]["cubrid-role"], "review")
+        self.assertEqual(
+            self.branches["CBRD-27325"]["pr-url"],
+            "https://github.com/CUBRID/cubrid/pull/7887",
+        )
+        self.assertTrue(
+            any(cmd[:4] == ["git", "worktree", "remove", "--force"] for cmd, _ in self.calls)
+        )
+        self.assertTrue(any(cmd[:4] == ["git", "branch", "-D", "CBRD-27325"] for cmd, _ in self.calls))
+
+    def test_review_cleans_up_partial_worktree_when_config_lock_retries_exhausted(self) -> None:
+        checkout_attempts = 0
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal checkout_attempts
+            if command[:3] == ["gh", "pr", "checkout"]:
+                self.calls.append((list(command), Path(os.fspath(kwargs.get("cwd") or self.control))))
+                checkout_attempts += 1
+                target = Path(command[command.index("--worktree") + 1])
+                branch = command[command.index("--branch") + 1]
+                target.mkdir(parents=True, exist_ok=True)
+                if target not in self.registered_paths:
+                    self.registered_paths.append(target)
+                self.branches.setdefault(branch, {})["path"] = os.fspath(target)
+                return subprocess.CompletedProcess(
+                    command,
+                    255,
+                    "",
+                    "error: could not lock config file /tmp/repo/.git/config: File exists",
+                )
+            return self._subprocess_run(command, **kwargs)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("cubrid_worktree.review.time.sleep"),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(["review", "7887", "--no-prepare", "--json"], env=self._env())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        err = json.loads(stderr.getvalue())["error"]
+        self.assertEqual(err["code"], "EXTERNAL_COMMAND_FAILED")
+        self.assertEqual(checkout_attempts, 4)
+        self.assertFalse((self.parent / "CBRD-27325").exists())
+        self.assertNotIn("CBRD-27325", self.branches)
+
+    def test_set_branch_metadata_retries_on_config_lock_error(self) -> None:
+        config_attempts = 0
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal config_attempts
+            if command[:4] == ["git", "config", "--local", "--replace-all"]:
+                config_attempts += 1
+                if config_attempts == 1:
+                    return subprocess.CompletedProcess(
+                        command,
+                        255,
+                        "",
+                        "error: could not lock config file /tmp/repo/.git/config: File exists",
+                    )
+            return self._subprocess_run(command, **kwargs)
+
+        with (
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch("cubrid_worktree.git_ops.time.sleep") as mock_sleep,
+        ):
+            set_branch_role(self.control, "CBRD-27325", "review")
+
+        self.assertEqual(config_attempts, 2)
+        mock_sleep.assert_called_once()
+        self.assertEqual(self.branches["CBRD-27325"]["cubrid-role"], "review")
+
+    def test_concurrent_reviews_serialize_on_control_repo_lock(self) -> None:
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required")
+
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            parent = root / "cb"
+            parent.mkdir()
+            remote = root / "origin.git"
+            seed = root / "seed"
+            control = parent / "develop"
+            git_env = {
+                "HOME": os.fspath(root / "home"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+                "CUBRID_WORKTREE_CONTROL_DIR": os.fspath(control),
+                "CUBRID_WORKTREE_PARENT": os.fspath(parent),
+                "HERDR_ENV": "0",
+            }
+            (root / "home").mkdir()
+
+            def run_real_git(cwd: Path, *args: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [git, "-C", os.fspath(cwd), *map(str, args)],
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            run_real_git(root, "init", "--bare", "--initial-branch=develop", remote)
+            run_real_git(root, "clone", remote, seed)
+            (seed / "README.md").write_text("base\n")
+            run_real_git(seed, "add", ".")
+            run_real_git(seed, "commit", "-m", "initial")
+            run_real_git(seed, "push", "-u", "origin", "develop")
+            run_real_git(root, "clone", remote, control)
+
+            real_subprocess_run = subprocess.run
+            titles = {
+                8972: "[CBRD-27325] First PR",
+                8973: "[CBRD-27326] Second PR",
+            }
+            state_lock = threading.Lock()
+            active = 0
+            max_active = 0
+
+            def selective_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal active, max_active
+                if command[:3] == ["gh", "pr", "view"]:
+                    number = int(command[3].rsplit("/", 1)[-1])
+                    payload = {
+                        "number": number,
+                        "title": titles[number],
+                        "url": f"https://github.com/CUBRID/cubrid/pull/{number}",
+                    }
+                    return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+                if command[:3] == ["gh", "pr", "checkout"]:
+                    with state_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                    try:
+                        time.sleep(0.1)
+                        target = Path(command[command.index("--worktree") + 1])
+                        branch = command[command.index("--branch") + 1]
+                        run_real_git(control, "worktree", "add", "-b", branch, target, "HEAD")
+                        run_real_git(control, "config", "--local", f"branch.{branch}.remote", "origin")
+                        return subprocess.CompletedProcess(command, 0, "", "")
+                    finally:
+                        with state_lock:
+                            active -= 1
+                merged_kwargs = dict(kwargs)
+                merged_kwargs.setdefault("env", git_env)
+                return real_subprocess_run(command, **merged_kwargs)
+
+            config = resolve_config(env=git_env)
+            barrier = threading.Barrier(2)
+            results: dict[int, dict[str, object]] = {}
+            errors: list[BaseException] = []
+
+            def worker(pr_number: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    results[pr_number] = review_pr(
+                        str(pr_number),
+                        config,
+                        control,
+                        prepare=False,
+                        herdr=False,
+                        env=git_env,
+                    )
+                except BaseException as exc:  # pragma: no cover - surfaced by assertEqual
+                    errors.append(exc)
+
+            with mock.patch("subprocess.run", side_effect=selective_run):
+                threads = [
+                    threading.Thread(target=worker, args=(8972,)),
+                    threading.Thread(target=worker, args=(8973,)),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=15)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(max_active, 1)
+            self.assertEqual(set(results), {8972, 8973})
+            self.assertTrue((parent / "CBRD-27325").is_dir())
+            self.assertTrue((parent / "CBRD-27326").is_dir())
+            self.assertTrue((control / ".git" / "cubrid-worktree.lock").is_file())
+            self.assertEqual(
+                run_real_git(control, "config", "--local", "--get", "branch.CBRD-27325.cubrid-role").stdout.strip(),
+                "review",
+            )
+            self.assertEqual(
+                run_real_git(control, "config", "--local", "--get", "branch.CBRD-27326.pr-url").stdout.strip(),
+                "https://github.com/CUBRID/cubrid/pull/8973",
+            )
 
 
 if __name__ == "__main__":

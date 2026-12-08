@@ -8,10 +8,17 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from .errors import CliError
 from .naming import extract_single_ticket
@@ -19,6 +26,11 @@ from .naming import extract_single_ticket
 LEGACY_UNTICKETED_REVIEW_RE = re.compile(r"^review-noticket-pr-([1-9][0-9]*)$", re.IGNORECASE)
 PR_NUMBER_URL_RE = re.compile(r"/pull/([1-9][0-9]*)/?$")
 PROC_DIR = Path("/proc")
+CONFIG_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.25, 0.5)
+
+
+def is_git_config_lock_error(message: str) -> bool:
+    return "could not lock config file" in message.casefold()
 
 
 @dataclass(frozen=True)
@@ -61,25 +73,55 @@ def run_git(
     allowed: tuple[int, ...] = (0,),
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
-    try:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise CliError("MISSING_COMMAND", "Required command is not installed: git.", fix="Install git and ensure it is on PATH.") from exc
+    can_retry = bool(args) and args[0] == "config"
+    max_attempts = len(CONFIG_LOCK_RETRY_DELAYS) + 1 if can_retry else 1
+    for attempt in range(max_attempts):
+        try:
+            result = subprocess.run(
+                command,
+                cwd=cwd,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise CliError("MISSING_COMMAND", "Required command is not installed: git.", fix="Install git and ensure it is on PATH.") from exc
 
-    if result.returncode not in allowed:
+        if result.returncode in allowed:
+            return result
+
         detail = (result.stderr or result.stdout).strip()
+        if can_retry and is_git_config_lock_error(detail) and attempt < len(CONFIG_LOCK_RETRY_DELAYS):
+            time.sleep(CONFIG_LOCK_RETRY_DELAYS[attempt])
+            continue
+
         raise CliError(
             "GIT_FAILED",
             f"Git command failed ({' '.join(command)}): {detail or f'exit {result.returncode}'}",
             fix="Inspect the repository and branch state in the control checkout.",
         )
-    return result
+    raise AssertionError("unreachable")
+
+
+def git_common_dir(repo_dir: Path) -> Path:
+    return Path(
+        run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=repo_dir).stdout.strip()
+    ).resolve()
+
+
+@contextmanager
+def control_repo_lock(control_dir: Path) -> Iterator[None]:
+    """Serialize control-repo worktree and local config mutations across processes."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = git_common_dir(control_dir) / "cubrid-worktree.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def ensure_control_worktree(control_dir: Path, parent_dir: Path) -> Path:
@@ -396,23 +438,25 @@ def set_branch_pr_url(control_dir: Path, branch: str, pr_url: str) -> None:
 
 
 def add_worktree(control_dir: Path, target_path: Path, branch: str, base_ref: str) -> None:
-    run_git(
-        ["worktree", "add", "-b", branch, os.fspath(target_path), base_ref],
-        cwd=control_dir,
-    )
-    set_branch_role(control_dir, branch, "implement")
+    with control_repo_lock(control_dir):
+        run_git(
+            ["worktree", "add", "-b", branch, os.fspath(target_path), base_ref],
+            cwd=control_dir,
+        )
+        set_branch_role(control_dir, branch, "implement")
 
 
 def add_worktree_existing_branch(control_dir: Path, target_path: Path, branch: str) -> str:
-    run_git(
-        ["worktree", "add", os.fspath(target_path), branch],
-        cwd=control_dir,
-    )
-    existing_role = get_branch_role(control_dir, branch)
-    if existing_role:
-        return existing_role
-    set_branch_role(control_dir, branch, "implement")
-    return "implement"
+    with control_repo_lock(control_dir):
+        run_git(
+            ["worktree", "add", os.fspath(target_path), branch],
+            cwd=control_dir,
+        )
+        existing_role = get_branch_role(control_dir, branch)
+        if existing_role:
+            return existing_role
+        set_branch_role(control_dir, branch, "implement")
+        return "implement"
 
 
 def _is_strictly_inside(path: Path, root: Path) -> bool:
@@ -705,9 +749,7 @@ def delete_worktree(
     wt_gitdir = Path(
         run_git(["rev-parse", "--path-format=absolute", "--git-dir"], cwd=record.path).stdout.strip()
     ).resolve()
-    common_gitdir = Path(
-        run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=record.path).stdout.strip()
-    ).resolve()
+    common_gitdir = git_common_dir(record.path)
     if wt_gitdir == common_gitdir or wt_gitdir.parent != (common_gitdir / "worktrees").resolve():
         raise CliError(
             "PROTECTED_WORKTREE",
@@ -870,54 +912,55 @@ def delete_worktree(
     warning = _reset_workenv(record.path, active_env)
     if warning:
         warnings.append(warning)
-    run_git(remove_cmd, cwd=control_dir)
-    if install_status == "remove":
-        try:
-            _rmtree_writable(install)
-            install_status = "removed"
-        except OSError as exc:
-            install_status = "failed"
-            warnings.append(f"Could not remove install {install}: {exc}")
+    with control_repo_lock(control_dir):
+        run_git(remove_cmd, cwd=control_dir)
+        if install_status == "remove":
+            try:
+                _rmtree_writable(install)
+                install_status = "removed"
+            except OSError as exc:
+                install_status = "failed"
+                warnings.append(f"Could not remove install {install}: {exc}")
 
-    if not delete_branch:
-        branch_deletion: dict[str, Any] = {
-            "requested": False,
-            "deleted": False,
-            "branch": record.branch,
-            "status": "skipped",
-            "reason": "not requested",
-        }
-    elif not record.branch:
-        branch_deletion = {
-            "requested": True,
-            "deleted": False,
-            "branch": None,
-            "status": "skipped",
-            "reason": "detached HEAD",
-        }
-    else:
-        flag = "-D" if force else "-d"
-        branch_result = run_git(["branch", flag, record.branch], cwd=control_dir, allowed=(0, 1))
-        if branch_result.returncode != 0:
-            detail = (branch_result.stderr or branch_result.stdout).strip()
-            raise CliError(
-                "BRANCH_DELETE_FAILED",
-                f"Worktree '{record.path}' was deleted, but deleting local branch '{record.branch}' failed: {detail}",
-                fix=f"Force-delete the branch if intended: git -C {control_dir} branch -D {record.branch}",
-                details={
-                    "worktree_deleted": True,
-                    "path": os.fspath(record.path),
-                    "branch": record.branch,
-                    "warnings": warnings,
-                },
-            )
-        branch_deletion = {
-            "requested": True,
-            "deleted": True,
-            "branch": record.branch,
-            "status": "deleted",
-            "force": force,
-        }
+        if not delete_branch:
+            branch_deletion: dict[str, Any] = {
+                "requested": False,
+                "deleted": False,
+                "branch": record.branch,
+                "status": "skipped",
+                "reason": "not requested",
+            }
+        elif not record.branch:
+            branch_deletion = {
+                "requested": True,
+                "deleted": False,
+                "branch": None,
+                "status": "skipped",
+                "reason": "detached HEAD",
+            }
+        else:
+            flag = "-D" if force else "-d"
+            branch_result = run_git(["branch", flag, record.branch], cwd=control_dir, allowed=(0, 1))
+            if branch_result.returncode != 0:
+                detail = (branch_result.stderr or branch_result.stdout).strip()
+                raise CliError(
+                    "BRANCH_DELETE_FAILED",
+                    f"Worktree '{record.path}' was deleted, but deleting local branch '{record.branch}' failed: {detail}",
+                    fix=f"Force-delete the branch if intended: git -C {control_dir} branch -D {record.branch}",
+                    details={
+                        "worktree_deleted": True,
+                        "path": os.fspath(record.path),
+                        "branch": record.branch,
+                        "warnings": warnings,
+                    },
+                )
+            branch_deletion = {
+                "requested": True,
+                "deleted": True,
+                "branch": record.branch,
+                "status": "deleted",
+                "force": force,
+            }
 
     return {
         "action": "delete",

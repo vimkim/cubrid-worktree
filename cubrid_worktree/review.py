@@ -7,7 +7,9 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,17 @@ from typing import Any
 from .config import Config
 from .errors import CliError, SelectionCancelled
 from .git_ops import (
+    CONFIG_LOCK_RETRY_DELAYS,
     WorktreeRecord,
+    control_repo_lock,
     exact_conflict_error,
     find_existing_pr_worktree,
     find_ticket_siblings,
+    is_git_config_lock_error,
     is_target_occupied,
     list_worktrees,
+    local_branch_exists,
+    run_git,
     set_branch_pr_url,
     set_branch_role,
 )
@@ -310,6 +317,48 @@ def name_pr(
     }
 
 
+def _cleanup_partial_review_checkout(control_dir: Path, target_path: Path, branch: str) -> None:
+    try:
+        if os.path.lexists(target_path):
+            run_git(["worktree", "remove", "--force", os.fspath(target_path)], cwd=control_dir, allowed=(0, 128))
+        if local_branch_exists(control_dir, branch):
+            run_git(["branch", "-D", branch], cwd=control_dir, allowed=(0, 1))
+    except CliError:
+        pass
+
+
+def _checkout_pr_worktree(
+    control_dir: Path,
+    repository: str,
+    number: int,
+    branch: str,
+    target_path: Path,
+) -> None:
+    command = [
+        "gh",
+        "pr",
+        "checkout",
+        str(number),
+        "--repo",
+        repository,
+        "--branch",
+        branch,
+        "--worktree",
+        os.fspath(target_path),
+    ]
+    for attempt in range(len(CONFIG_LOCK_RETRY_DELAYS) + 1):
+        try:
+            _run_capture(command, cwd=control_dir)
+            return
+        except CliError as exc:
+            if is_git_config_lock_error(exc.message) and attempt < len(CONFIG_LOCK_RETRY_DELAYS):
+                time.sleep(CONFIG_LOCK_RETRY_DELAYS[attempt])
+                _cleanup_partial_review_checkout(control_dir, target_path, branch)
+                continue
+            _cleanup_partial_review_checkout(control_dir, target_path, branch)
+            raise
+
+
 def review_pr(
     pr_selector: str,
     config: Config,
@@ -324,18 +373,54 @@ def review_pr(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     number, title, canonical_url = load_pr_details(pr_selector, config, control_dir)
-    worktrees = list_worktrees(control_dir)
     ticket = extract_ticket_from_title(title)
 
-    existing = find_existing_pr_worktree(worktrees, number, canonical_url, ticket)
-    if existing is not None:
-        if not reuse:
-            raise CliError(
-                "ALREADY_EXISTS",
-                f"Review worktree for PR #{number} already exists at {existing.path} (branch: {existing.branch or 'detached'}).",
-                fix=f"Pass --reuse or run: cubrid-worktree open {existing.path.name}",
+    existing: WorktreeRecord | None = None
+    target = None
+    target_path: Path | None = None
+    siblings: list[dict[str, str]] = []
+
+    lock_ctx = nullcontext() if dry_run else control_repo_lock(control_dir)
+    with lock_ctx:
+        worktrees = list_worktrees(control_dir)
+        existing = find_existing_pr_worktree(worktrees, number, canonical_url, ticket)
+        if existing is not None:
+            if not reuse:
+                raise CliError(
+                    "ALREADY_EXISTS",
+                    f"Review worktree for PR #{number} already exists at {existing.path} (branch: {existing.branch or 'detached'}).",
+                    fix=f"Pass --reuse or run: cubrid-worktree open {existing.path.name}",
+                )
+            siblings = find_ticket_siblings(worktrees, config.parent_dir, existing.ticket, exclude_path=existing.path)
+        else:
+            target = choose_review_target(
+                number,
+                title,
+                lambda name: is_target_occupied(control_dir, config.parent_dir, name, worktrees),
             )
-        siblings = find_ticket_siblings(worktrees, config.parent_dir, existing.ticket, exclude_path=existing.path)
+            target_path = config.parent_dir / target.name
+            conflict = exact_conflict_error(control_dir, target_path, target.name, worktrees)
+            if conflict is not None:
+                raise CliError(
+                    "ALREADY_EXISTS",
+                    f"Cannot create review worktree '{target.name}': {conflict}",
+                    fix="Inspect existing worktrees with `cubrid-worktree list`.",
+                )
+
+            siblings = find_ticket_siblings(worktrees, config.parent_dir, target.ticket, exclude_path=target_path)
+            if not dry_run:
+                _checkout_pr_worktree(control_dir, config.repository, number, target.name, target_path)
+                try:
+                    set_branch_pr_url(target_path, target.name, canonical_url)
+                    set_branch_role(target_path, target.name, "review")
+                except CliError as exc:
+                    raise CliError(
+                        "METADATA_FAILED",
+                        f"{exc.message}\nThe review worktree remains at: {target_path}",
+                        fix=f"Record PR association with: gh-pr-associate {canonical_url}",
+                    ) from exc
+
+    if existing is not None:
         prep_result = (
             {"status": "skipped", "reason": "already prepared"}
             if (not prepare or is_worktree_prepared(existing.path))
@@ -377,21 +462,7 @@ def review_pr(
             "dry_run": dry_run,
         }
 
-    target = choose_review_target(
-        number,
-        title,
-        lambda name: is_target_occupied(control_dir, config.parent_dir, name, worktrees),
-    )
-    target_path = config.parent_dir / target.name
-    conflict = exact_conflict_error(control_dir, target_path, target.name, worktrees)
-    if conflict is not None:
-        raise CliError(
-            "ALREADY_EXISTS",
-            f"Cannot create review worktree '{target.name}': {conflict}",
-            fix="Inspect existing worktrees with `cubrid-worktree list`.",
-        )
-
-    siblings = find_ticket_siblings(worktrees, config.parent_dir, target.ticket, exclude_path=target_path)
+    assert target is not None and target_path is not None
     if dry_run:
         prep_result = (
             run_prepare(config, target_path, dry_run=True)
@@ -431,31 +502,6 @@ def review_pr(
             "herdr": herdr_result,
             "dry_run": True,
         }
-
-    _run_capture(
-        [
-            "gh",
-            "pr",
-            "checkout",
-            str(number),
-            "--repo",
-            config.repository,
-            "--branch",
-            target.name,
-            "--worktree",
-            os.fspath(target_path),
-        ],
-        cwd=control_dir,
-    )
-    try:
-        set_branch_pr_url(target_path, target.name, canonical_url)
-        set_branch_role(target_path, target.name, "review")
-    except CliError as exc:
-        raise CliError(
-            "METADATA_FAILED",
-            f"{exc.message}\nThe review worktree remains at: {target_path}",
-            fix=f"Record PR association with: gh-pr-associate {canonical_url}",
-        ) from exc
 
     prep_result = (
         run_prepare(config, target_path, dry_run=False)
