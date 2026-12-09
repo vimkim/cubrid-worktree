@@ -42,9 +42,10 @@ Before creating a worktree, check what already exists for that ticket from any `
 
 ```bash
 cubrid-worktree list CBRD-NNNNN --json
+cubrid-worktree list --only-stale --json
 ```
 
-Use the result to decide whether to reuse an existing worktree (`open` or `--reuse`), create the primary `CBRD-NNNNN` worktree, or create a derived `CBRD-NNNNN-<summary>` worktree.
+Use `--stale` or `--only-stale` (with optional `--target <ref>`, default `origin/develop`) for a read-only merge and cleanliness audit when identifying cleanup candidates. Use the result to decide whether to reuse an existing worktree (`open` or `--reuse`), create the primary `CBRD-NNNNN` worktree, or create a derived `CBRD-NNNNN-<summary>` worktree.
 
 ### 4. Create, review, open, or delete from any directory
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -457,6 +459,297 @@ def add_worktree_existing_branch(control_dir: Path, target_path: Path, branch: s
             return existing_role
         set_branch_role(control_dir, branch, "implement")
         return "implement"
+
+
+def _resolve_commit_oid(control_dir: Path, ref: str) -> str | None:
+    stripped = ref.strip()
+    if not stripped:
+        return None
+    result = run_git(
+        ["rev-parse", "--verify", "--quiet", f"{stripped}^{{commit}}"],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    if result.returncode != 0:
+        return None
+    oid = result.stdout.strip()
+    return oid or None
+
+
+def _resolve_tree_oid(control_dir: Path, commit_oid: str) -> str | None:
+    result = run_git(
+        ["rev-parse", "--verify", "--quiet", f"{commit_oid}^{{tree}}"],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    if result.returncode != 0:
+        return None
+    oid = result.stdout.strip()
+    return oid or None
+
+
+def resolve_audit_target_ref(control_dir: Path, target_ref: str) -> str:
+    if target_ref == "origin/develop" and _resolve_commit_oid(control_dir, "origin/develop") is None:
+        if _resolve_commit_oid(control_dir, "develop") is not None:
+            return "develop"
+    return target_ref
+
+
+@dataclass
+class _PatchIdCache:
+    lock: threading.Lock
+    by_target: dict[tuple[str, int], set[str]]
+
+
+_PATCH_ID_CACHE: contextvars.ContextVar[_PatchIdCache | None] = contextvars.ContextVar(
+    "cubrid_worktree_patch_id_cache",
+    default=None,
+)
+
+
+@contextmanager
+def patch_id_cache_scope() -> Iterator[None]:
+    token = _PATCH_ID_CACHE.set(_PatchIdCache(lock=threading.Lock(), by_target={}))
+    try:
+        yield
+    finally:
+        _PATCH_ID_CACHE.reset(token)
+
+
+def _compute_patch_ids(control_dir: Path, commits: list[str]) -> set[str]:
+    if not commits:
+        return set()
+    payload = ("\n".join(commits) + "\n").encode("utf-8")
+    try:
+        diff_proc = subprocess.run(
+            ["git", "diff-tree", "--root", "-p", "--stdin"],
+            cwd=control_dir,
+            input=payload,
+            check=False,
+            capture_output=True,
+        )
+    except FileNotFoundError as exc:
+        raise CliError(
+            "MISSING_COMMAND",
+            "Required command is not installed: git.",
+            fix="Install git and ensure it is on PATH.",
+        ) from exc
+    if diff_proc.returncode != 0 or not diff_proc.stdout:
+        return set()
+
+    try:
+        patch_proc = subprocess.run(
+            ["git", "patch-id", "--stable"],
+            cwd=control_dir,
+            input=diff_proc.stdout,
+            check=False,
+            capture_output=True,
+        )
+    except FileNotFoundError as exc:
+        raise CliError(
+            "MISSING_COMMAND",
+            "Required command is not installed: git.",
+            fix="Install git and ensure it is on PATH.",
+        ) from exc
+    if patch_proc.returncode != 0 or not patch_proc.stdout:
+        return set()
+
+    patch_ids: set[str] = set()
+    for line in patch_proc.stdout.decode("ascii", errors="replace").splitlines():
+        parts = line.split()
+        if parts:
+            patch_ids.add(parts[0])
+    return patch_ids
+
+
+def _get_target_patch_ids(control_dir: Path, target_oid: str, max_patch_commits: int) -> set[str]:
+    cache = _PATCH_ID_CACHE.get()
+    key = (target_oid, max_patch_commits)
+    if cache is not None:
+        with cache.lock:
+            cached = cache.by_target.get(key)
+            if cached is not None:
+                return cached
+            rev_result = run_git(
+                ["rev-list", "--no-merges", f"--max-count={max_patch_commits}", target_oid],
+                cwd=control_dir,
+                allowed=(0, 1, 128),
+            )
+            target_commits = [line.strip() for line in rev_result.stdout.splitlines() if line.strip()]
+            patch_ids = _compute_patch_ids(control_dir, target_commits)
+            cache.by_target[key] = patch_ids
+            return patch_ids
+
+    rev_result = run_git(
+        ["rev-list", "--no-merges", f"--max-count={max_patch_commits}", target_oid],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    target_commits = [line.strip() for line in rev_result.stdout.splitlines() if line.strip()]
+    return _compute_patch_ids(control_dir, target_commits)
+
+
+def classify_branch_merged(
+    control_dir: Path,
+    ref: str,
+    target_ref: str,
+    *,
+    max_patch_commits: int = 200,
+) -> dict[str, Any]:
+    ref_oid = _resolve_commit_oid(control_dir, ref)
+    if ref_oid is None:
+        return {
+            "merged": False,
+            "merge_kind": None,
+            "target_ref": target_ref,
+            "error": f"Cannot resolve ref '{ref}'.",
+        }
+    target_oid = _resolve_commit_oid(control_dir, target_ref)
+    if target_oid is None:
+        return {
+            "merged": False,
+            "merge_kind": None,
+            "target_ref": target_ref,
+            "error": f"Cannot resolve target ref '{target_ref}'.",
+        }
+
+    # 1. same-commit
+    if ref_oid == target_oid:
+        return {"merged": True, "merge_kind": "same-commit", "target_ref": target_ref, "error": None}
+
+    # 2. ancestor
+    ancestor_res = run_git(
+        ["merge-base", "--is-ancestor", ref_oid, target_oid],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    if ancestor_res.returncode == 0:
+        return {"merged": True, "merge_kind": "ancestor", "target_ref": target_ref, "error": None}
+
+    # 3. no-added-changes (diff from merge-base to ref is empty)
+    no_added_res = run_git(
+        ["diff", "--quiet", f"{target_oid}...{ref_oid}"],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    if no_added_res.returncode == 0:
+        return {"merged": True, "merge_kind": "no-added-changes", "target_ref": target_ref, "error": None}
+
+    # 4. trees-match
+    ref_tree = _resolve_tree_oid(control_dir, ref_oid)
+    target_tree = _resolve_tree_oid(control_dir, target_oid)
+    if ref_tree is not None and target_tree is not None and ref_tree == target_tree:
+        return {"merged": True, "merge_kind": "trees-match", "target_ref": target_ref, "error": None}
+
+    # 5. merge-adds-nothing (in-memory three-way merge produces target's tree)
+    if target_tree is not None:
+        try:
+            merge_tree_proc = subprocess.run(
+                ["git", "merge-tree", "--write-tree", "--no-messages", target_oid, ref_oid],
+                cwd=control_dir,
+                check=False,
+                capture_output=True,
+            )
+        except FileNotFoundError as exc:
+            raise CliError(
+                "MISSING_COMMAND",
+                "Required command is not installed: git.",
+                fix="Install git and ensure it is on PATH.",
+            ) from exc
+        if merge_tree_proc.returncode == 0:
+            merged_lines = merge_tree_proc.stdout.decode("ascii", errors="replace").splitlines()
+            merged_tree = merged_lines[0].strip() if merged_lines else ""
+            if merged_tree == target_tree:
+                return {
+                    "merged": True,
+                    "merge_kind": "merge-adds-nothing",
+                    "target_ref": target_ref,
+                    "error": None,
+                }
+
+    # 6. patch-id-match
+    if max_patch_commits > 0:
+        branch_rev_res = run_git(
+            ["rev-list", "--no-merges", f"--max-count={max_patch_commits + 1}", f"{target_oid}..{ref_oid}"],
+            cwd=control_dir,
+            allowed=(0, 1, 128),
+        )
+        branch_commits = [line.strip() for line in branch_rev_res.stdout.splitlines() if line.strip()]
+        if 0 < len(branch_commits) <= max_patch_commits:
+            branch_patch_ids = _compute_patch_ids(control_dir, branch_commits)
+            if branch_patch_ids:
+                target_patch_ids = _get_target_patch_ids(control_dir, target_oid, max_patch_commits)
+                if branch_patch_ids <= target_patch_ids:
+                    return {
+                        "merged": True,
+                        "merge_kind": "patch-id-match",
+                        "target_ref": target_ref,
+                        "error": None,
+                    }
+
+    return {"merged": False, "merge_kind": None, "target_ref": target_ref, "error": None}
+
+
+def audit_worktree_staleness(
+    control_dir: Path,
+    record: WorktreeRecord,
+    *,
+    target_ref: str,
+) -> dict[str, Any]:
+    effective_target = resolve_audit_target_ref(control_dir, target_ref)
+    ref = record.branch or record.head
+    if not ref:
+        audit: dict[str, Any] = {
+            "merged": False,
+            "merge_kind": None,
+            "target_ref": effective_target,
+            "error": "Worktree has no branch or HEAD commit.",
+        }
+    else:
+        audit = classify_branch_merged(control_dir, ref, effective_target)
+
+    clean: bool | None
+    status_error: str | None = None
+    if record.prunable or not record.path.exists():
+        clean = None
+    else:
+        try:
+            super_status = git_status_porcelain(record.path)
+            if super_status:
+                clean = False
+            else:
+                sub_info = inspect_worktree_submodules(record.path)
+                if sub_info["broken"]:
+                    clean = None
+                    broken_names = ", ".join(item["path"] for item in sub_info["broken"])
+                    status_error = f"Cannot inspect submodule state: {broken_names}"
+                elif sub_info["dirty"]:
+                    clean = False
+                else:
+                    clean = True
+        except (CliError, OSError) as exc:
+            clean = None
+            status_error = exc.message if isinstance(exc, CliError) else str(exc)
+
+    error = audit["error"]
+    if status_error:
+        error = f"{error}; {status_error}" if error else status_error
+
+    stale_candidate = bool(
+        not record.is_main
+        and not record.locked
+        and not record.prunable
+        and audit["merged"]
+        and clean is True
+    )
+    return {
+        "merged": audit["merged"],
+        "merge_kind": audit["merge_kind"],
+        "target_ref": audit["target_ref"],
+        "clean": clean,
+        "stale_candidate": stale_candidate,
+        "error": error,
+    }
 
 
 def _is_strictly_inside(path: Path, root: Path) -> bool:

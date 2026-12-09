@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
 import os
 import re
 import sys
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from .git_ops import (
     WorktreeRecord,
     add_worktree,
     add_worktree_existing_branch,
+    audit_worktree_staleness,
     delete_worktree,
     ensure_control_worktree,
     fetch_base_if_remote,
@@ -28,6 +31,8 @@ from .git_ops import (
     get_branch_role,
     list_worktrees,
     local_branch_exists,
+    patch_id_cache_scope,
+    resolve_audit_target_ref,
     validate_branch_name,
 )
 from .herdr import open_in_herdr, open_review_in_herdr
@@ -505,6 +510,25 @@ def handle_name(args: argparse.Namespace, config: Config) -> tuple[dict[str, Any
     return name_pr(args.pr, config, control_dir, title=args.title), 0
 
 
+def _format_stale_tag(stale: dict[str, Any], row: dict[str, Any]) -> str:
+    if stale.get("error") and not stale.get("merged"):
+        return "error"
+    if stale.get("stale_candidate"):
+        return f"stale:{stale.get('merge_kind') or 'merged'}"
+    if stale.get("merged"):
+        kind = stale.get("merge_kind") or "merged"
+        if row.get("is_main"):
+            return f"merged-main:{kind}"
+        if row.get("locked"):
+            return f"merged-locked:{kind}"
+        if row.get("prunable"):
+            return f"merged-prunable:{kind}"
+        if stale.get("clean") is False:
+            return f"merged-dirty:{kind}"
+        return f"merged:{kind}"
+    return "unmerged"
+
+
 def handle_list(args: argparse.Namespace, config: Config) -> tuple[dict[str, Any], int]:
     control_dir = ensure_control_worktree(config.control_dir, config.parent_dir)
     worktrees = list_worktrees(control_dir)
@@ -522,12 +546,52 @@ def handle_list(args: argparse.Namespace, config: Config) -> tuple[dict[str, Any
     else:
         filtered = worktrees
 
+    stale_mode = bool(getattr(args, "stale", False) or getattr(args, "only_stale", False))
+    if not stale_mode:
+        return {
+            "action": "list",
+            "control_dir": os.fspath(control_dir),
+            "parent_dir": os.fspath(config.parent_dir),
+            "ticket_filter": ticket_filter,
+            "worktrees": [record.to_dict() for record in filtered],
+        }, 0
+
+    target_ref = resolve_audit_target_ref(control_dir, getattr(args, "target", "origin/develop"))
+    with patch_id_cache_scope():
+        if len(filtered) > 1:
+            def _audit(rec: WorktreeRecord) -> dict[str, Any]:
+                return audit_worktree_staleness(control_dir, rec, target_ref=target_ref)
+
+            with ThreadPoolExecutor(max_workers=min(8, len(filtered))) as executor:
+                futures = [
+                    executor.submit(contextvars.copy_context().run, _audit, rec)
+                    for rec in filtered
+                ]
+                audits = [fut.result() for fut in futures]
+        else:
+            audits = [
+                audit_worktree_staleness(control_dir, rec, target_ref=target_ref)
+                for rec in filtered
+            ]
+
+    rows: list[dict[str, Any]] = []
+    only_stale = bool(getattr(args, "only_stale", False))
+    for record, stale_info in zip(filtered, audits):
+        if only_stale and not stale_info["stale_candidate"]:
+            continue
+        row = record.to_dict()
+        row["stale"] = stale_info
+        rows.append(row)
+
     return {
         "action": "list",
         "control_dir": os.fspath(control_dir),
         "parent_dir": os.fspath(config.parent_dir),
         "ticket_filter": ticket_filter,
-        "worktrees": [record.to_dict() for record in filtered],
+        "stale_audit": True,
+        "only_stale": only_stale,
+        "target_ref": target_ref,
+        "worktrees": rows,
     }, 0
 
 
@@ -552,13 +616,20 @@ def _format_human(data: dict[str, Any]) -> str:
         rows = data.get("worktrees", [])
         if not rows:
             suffix = f" for {data['ticket_filter']}" if data.get("ticket_filter") else ""
+            if data.get("only_stale"):
+                return f"No stale worktrees found{suffix}."
             return f"No worktrees found{suffix}."
         lines = []
         for row in rows:
             branch = row["branch"] or "(detached)"
             extras = [x for x in (row.get("role"), row.get("pr_url")) if x]
             suffix = f" ({', '.join(extras)})" if extras else ""
-            lines.append(f"{row['name']}\t{branch}\t{row['path']}{suffix}")
+            stale = row.get("stale")
+            if isinstance(stale, dict):
+                tag = _format_stale_tag(stale, row)
+                lines.append(f"{row['name']}\t{branch}\t{row['path']}{suffix}\t[{tag}]")
+            else:
+                lines.append(f"{row['name']}\t{branch}\t{row['path']}{suffix}")
         return "\n".join(lines)
 
     if action == "name":
@@ -671,19 +742,21 @@ def _format_human(data: dict[str, Any]) -> str:
 def _format_plain(data: dict[str, Any]) -> str:
     action = data.get("action")
     if action == "list":
-        return "\n".join(
-            "\t".join(
-                [
-                    row["name"],
-                    row.get("ticket") or "-",
-                    row.get("role") or "-",
-                    row.get("branch") or "detached",
-                    row["path"],
-                    row.get("pr_url") or "-",
-                ]
-            )
-            for row in data.get("worktrees", [])
-        )
+        lines = []
+        for row in data.get("worktrees", []):
+            fields = [
+                row["name"],
+                row.get("ticket") or "-",
+                row.get("role") or "-",
+                row.get("branch") or "detached",
+                row["path"],
+                row.get("pr_url") or "-",
+            ]
+            stale = row.get("stale")
+            if isinstance(stale, dict):
+                fields.append(_format_stale_tag(stale, row))
+            lines.append("\t".join(fields))
+        return "\n".join(lines)
     if action == "name":
         return "\t".join(
             [
@@ -802,6 +875,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     list_p = subparsers.add_parser("list", help="List registered CUBRID worktrees")
     list_p.add_argument("ticket", nargs="?", help="Optional JIRA ticket key filter (e.g. CBRD-28099)")
+    list_p.add_argument(
+        "--stale",
+        action="store_true",
+        help="Audit each worktree against --target (read-only) and report merge/clean status",
+    )
+    list_p.add_argument(
+        "--only-stale",
+        action="store_true",
+        help="Show only clean, unlocked, non-main worktrees already merged into --target (implies --stale)",
+    )
+    list_p.add_argument(
+        "--target",
+        default="origin/develop",
+        help="Target ref for --stale/--only-stale merge audit (default: origin/develop)",
+    )
     _add_common_path_flags(list_p)
     _add_output_flags(list_p)
 

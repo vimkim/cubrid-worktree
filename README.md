@@ -115,6 +115,10 @@ cubrid-worktree open CBRD-28099-bench
 # List worktrees (optionally filtered by ticket)
 cubrid-worktree list
 cubrid-worktree list CBRD-28099 --json
+
+# Read-only merge and cleanliness audit against origin/develop (or --target <ref>)
+cubrid-worktree list --stale --json
+cubrid-worktree list --only-stale --plain
 ```
 
 ### Safe delete & cleanup
