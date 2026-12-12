@@ -1160,17 +1160,14 @@ def delete_worktree(
             "branch_deletion": branch_preview,
         }
 
-    deinitialized = False
     cleaned_paths: list[str] = []
     modules_gitdir_removed = False
 
+    # Never run `git submodule deinit` here: in a linked worktree it rewrites the common
+    # .git/config shared by every worktree and unregisters submodule.<name>.* for all of
+    # them (failure-tracker #88). `git worktree remove` only needs the submodules to be
+    # unpopulated and the per-worktree modules/ gitdir gone, so empty and remove those directly.
     if sub_info["top_level"] or sub_info["populated"] or modules_gitdir_present:
-        gitmodules = record.path / ".gitmodules"
-        if gitmodules.is_file() and not gitmodules.is_symlink():
-            deinit_cmd = ["submodule", "deinit", "--force", "--all"] if force else ["submodule", "deinit", "--all"]
-            run_git(deinit_cmd, cwd=record.path)
-            deinitialized = True
-
         for rel in sub_info["top_level"]:
             rel_posix = PurePosixPath(rel)
             sub_dir = record.path.joinpath(*rel_posix.parts)
@@ -1271,7 +1268,7 @@ def delete_worktree(
         "submodules": {
             "discovered": sub_info["top_level"],
             "populated": sub_info["populated"],
-            "deinitialized": deinitialized,
+            "deinitialized": False,
             "cleaned_paths": cleaned_paths,
             "modules_gitdir_present": modules_gitdir_present,
             "modules_gitdir_removed": modules_gitdir_removed,

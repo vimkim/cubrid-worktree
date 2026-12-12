@@ -269,11 +269,57 @@ class DeleteWorktreeTest(unittest.TestCase):
         self.assertTrue(data["deleted"])
         self.assertEqual(data["submodules"]["discovered"], ["cubrid-cci"])
         self.assertEqual(data["submodules"]["populated"], ["cubrid-cci"])
-        self.assertTrue(data["submodules"]["deinitialized"])
+        self.assertFalse(data["submodules"]["deinitialized"])
+        self.assertEqual(data["submodules"]["cleaned_paths"], ["cubrid-cci"])
         self.assertTrue(data["submodules"]["modules_gitdir_present"])
         self.assertTrue(data["submodules"]["modules_gitdir_removed"])
         self.assertFalse(wt.exists())
         self.assertFalse(wt_meta_dir.exists())
+
+    def _shared_submodule_config(self) -> list[str]:
+        result = self._git(self.control, "config", "--get-regexp", r"^submodule\.", check=False)
+        return sorted(line for line in result.stdout.splitlines() if line)
+
+    def test_delete_preserves_shared_submodule_config_and_sibling_worktree_state(self) -> None:
+        # Regression for failure-tracker #88: `git submodule deinit` run inside a linked worktree
+        # rewrites the common .git/config (no extensions.worktreeConfig), which unregistered
+        # submodule.<name>.* for every other worktree of the same repository.
+        self._create_submodule_remote("cubrid-cci", add_to_seed_at="cubrid-cci")
+        self._create_submodule_remote("cubrid-jdbc", add_to_seed_at="cubrid-jdbc")
+        self._git(self.control, "pull", "--ff-only")
+        self._git(self.control, "submodule", "init")
+
+        for name in ("CBRD-210", "CBRD-211", "CBRD-212"):
+            code, _, err = self._run_cli("create", name, "--no-prepare", "--json")
+            self.assertEqual(code, 0, err)
+            self._git(self.parent / name, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+
+        config_before = self._shared_submodule_config()
+        self.assertTrue(any(line.startswith("submodule.cubrid-cci.url ") for line in config_before), config_before)
+        self.assertTrue(any(line.startswith("submodule.cubrid-jdbc.url ") for line in config_before), config_before)
+        sibling = self.parent / "CBRD-212"
+        sibling_status_before = self._git(sibling, "submodule", "status").stdout
+
+        del_code, del_out, del_err = self._run_cli("delete", "CBRD-210", "--json")
+        self.assertEqual(del_code, 0, del_err)
+        data = json.loads(del_out)["data"]
+        self.assertTrue(data["deleted"])
+        self.assertEqual(self._shared_submodule_config(), config_before)
+        self.assertFalse((self.parent / "CBRD-210").exists())
+        self.assertEqual(sorted(data["submodules"]["cleaned_paths"]), ["cubrid-cci", "cubrid-jdbc"])
+
+        force_code, _, force_err = self._run_cli("delete", "CBRD-211", "--force", "--json")
+        self.assertEqual(force_code, 0, force_err)
+        self.assertFalse((self.parent / "CBRD-211").exists())
+        self.assertEqual(self._shared_submodule_config(), config_before)
+
+        sibling_status_after = self._git(sibling, "submodule", "status").stdout
+        self.assertEqual(sibling_status_after, sibling_status_before)
+        for line in sibling_status_after.splitlines():
+            self.assertFalse(line.startswith("-"), f"sibling submodule became uninitialized: {line}")
+        for sub in ("cubrid-cci", "cubrid-jdbc"):
+            self.assertTrue((sibling / sub / "lib.txt").is_file())
+        self.assertEqual(self._git(sibling, "status", "--porcelain").stdout, "")
 
     def test_delete_clean_worktree_with_unregistered_populated_submodule_without_force(self) -> None:
         self._create_submodule_remote("cubrid-jdbc", add_to_seed_at="cubrid-jdbc")

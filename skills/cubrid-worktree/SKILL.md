@@ -88,7 +88,7 @@ Use `--stale` or `--only-stale` (with optional `--target <ref>`, default `origin
 
   - Inspects `.gitmodules` and index gitlinks directly (does not rely solely on `git submodule status`, so initialized submodules such as `cubrid-cci` and unregistered populated submodules such as `cubrid-jdbc` are both checked).
   - Refuses protected control/main worktrees, locked worktrees, active `cwd` inside the target, and dirty superprojects or submodules unless `--force` is explicitly approved.
-  - Runs `git submodule deinit --all`, empties any remaining clean populated submodule directories, removes `<common-git-dir>/worktrees/<name>/modules/`, re-verifies clean status, and runs plain `git worktree remove` (without `--force` in normal mode).
+  - Never runs `git submodule deinit` (in a linked worktree it rewrites the shared `.git/config` and unregisters `submodule.<name>.*` for every worktree); instead empties the clean populated submodule directories, removes `<common-git-dir>/worktrees/<name>/modules/`, re-verifies clean status, and runs plain `git worktree remove` (without `--force` in normal mode).
   - Preserves the local branch by default; pass `--delete-branch` to delete a merged local branch (`git branch -d`, or `-D` with `--force`).
   - Scope boundary: `cubrid-worktree delete` removes only the Git worktree (and optional local branch). Before deleting an initialized CUBRID worktree, verify no active `cub_master`/`cub_server`/`cub_broker`/`cub_cas` or agent sessions use it, and release its `cub-workenv` numeric allocation first if applicable (`cub-workenv reset --worktree <path> --apply`, since `cub-workenv prune` only inspects missing entries still registered in Git). Afterward, remove any unneeded matching install prefix (`~/.cub/install/<name>`).
 
