@@ -19,17 +19,19 @@ from .errors import CliError, SelectionCancelled
 from .git_ops import (
     CONFIG_LOCK_RETRY_DELAYS,
     WorktreeRecord,
+    branch_metadata,
+    classify_branch_merged,
     control_repo_lock,
     discover_direct_submodule_paths,
-    exact_conflict_error,
+    find_exact_conflict,
     find_existing_pr_worktree,
     find_ticket_siblings,
     git_status_porcelain,
     inspect_worktree_submodules,
     is_git_config_lock_error,
-    is_target_occupied,
     list_worktrees,
     local_branch_exists,
+    resolve_audit_target_ref,
     resolve_commit_oid,
     resolve_pr_remote,
     run_git,
@@ -272,6 +274,85 @@ def select_candidate_interactive(
     return by_url[selected_url]
 
 
+def _is_pr_review_branch_name(branch: str, pr_number: int, ticket: str | None) -> bool:
+    candidates = {f"pr-{pr_number}", f"review-noticket-pr-{pr_number}"}
+    if ticket:
+        t = ticket.casefold()
+        candidates.add(f"{t}-pr-{pr_number}")
+        candidates.add(f"review-{t}-pr-{pr_number}")
+    return branch.casefold() in candidates
+
+
+def _is_adoptable_stale_review_branch(
+    control_dir: Path,
+    branch: str,
+    pr_number: int,
+    canonical_url: str,
+    repository: str,
+    ticket: str | None,
+    all_meta: Mapping[str, Mapping[str, str]],
+) -> bool:
+    meta = all_meta.get(branch, {})
+    role = meta.get("cubrid-role")
+    pr_url = meta.get("pr-url")
+    if role == "implement":
+        return False
+    if pr_url and pr_url.rstrip("/").casefold() == canonical_url.rstrip("/").casefold():
+        return True
+    if role == "review" and _is_pr_review_branch_name(branch, pr_number, ticket):
+        return True
+    if role is None and pr_url is None and _is_pr_review_branch_name(branch, pr_number, ticket):
+        target_ref = resolve_audit_target_ref(control_dir, "origin/develop")
+        if classify_branch_merged(control_dir, branch, target_ref)["merged"]:
+            return True
+        branch_oid = resolve_commit_oid(control_dir, f"refs/heads/{branch}")
+        if branch_oid:
+            remote = resolve_pr_remote(control_dir, repository)
+            ls_res = run_git(
+                ["ls-remote", "--", remote, f"refs/pull/{pr_number}/head"],
+                cwd=control_dir,
+                allowed=(0, 1, 128),
+            )
+            if ls_res.returncode == 0:
+                first_line = next((line.strip() for line in ls_res.stdout.splitlines() if line.strip()), "")
+                remote_oid = first_line.split()[0] if first_line else ""
+                if remote_oid and remote_oid == branch_oid:
+                    return True
+        return False
+    return False
+
+
+def _is_review_target_occupied(
+    control_dir: Path,
+    parent_dir: Path,
+    name: str,
+    worktrees: list[WorktreeRecord],
+    *,
+    pr_number: int,
+    canonical_url: str,
+    repository: str,
+    ticket: str | None,
+    all_meta: Mapping[str, Mapping[str, str]],
+) -> bool:
+    target_path = parent_dir / name
+    if os.path.lexists(target_path):
+        return True
+    resolved_target = target_path.resolve()
+    if any(record.path == resolved_target or record.branch == name for record in worktrees):
+        return True
+    if not local_branch_exists(control_dir, name):
+        return False
+    return not _is_adoptable_stale_review_branch(
+        control_dir,
+        name,
+        pr_number,
+        canonical_url,
+        repository,
+        ticket,
+        all_meta,
+    )
+
+
 def name_pr(
     pr_selector: str,
     config: Config,
@@ -304,10 +385,21 @@ def name_pr(
             "existing": True,
         }
 
+    all_meta = branch_metadata(control_dir)
     target = choose_review_target(
         number,
         clean_title,
-        lambda name: is_target_occupied(control_dir, config.parent_dir, name, worktrees),
+        lambda name: _is_review_target_occupied(
+            control_dir,
+            config.parent_dir,
+            name,
+            worktrees,
+            pr_number=number,
+            canonical_url=canonical_url,
+            repository=config.repository,
+            ticket=ticket,
+            all_meta=all_meta,
+        ),
     )
     return {
         "action": "name",
@@ -482,6 +574,7 @@ def review_pr(
     target_path: Path | None = None
     siblings: list[dict[str, str]] = []
     sync_result: dict[str, Any] | None = None
+    adopted_stale_branch = False
 
     lock_ctx = nullcontext() if dry_run else control_repo_lock(control_dir)
     with lock_ctx:
@@ -503,23 +596,60 @@ def review_pr(
             )
             siblings = find_ticket_siblings(worktrees, config.parent_dir, existing.ticket, exclude_path=existing.path)
         else:
+            all_meta = branch_metadata(control_dir)
             target = choose_review_target(
                 number,
                 title,
-                lambda name: is_target_occupied(control_dir, config.parent_dir, name, worktrees),
+                lambda name: _is_review_target_occupied(
+                    control_dir,
+                    config.parent_dir,
+                    name,
+                    worktrees,
+                    pr_number=number,
+                    canonical_url=canonical_url,
+                    repository=config.repository,
+                    ticket=ticket,
+                    all_meta=all_meta,
+                ),
             )
             target_path = config.parent_dir / target.name
-            conflict = exact_conflict_error(control_dir, target_path, target.name, worktrees)
+            conflict = find_exact_conflict(control_dir, target_path, target.name, worktrees)
             if conflict is not None:
-                raise CliError(
-                    "ALREADY_EXISTS",
-                    f"Cannot create review worktree '{target.name}': {conflict}",
-                    fix="Inspect existing worktrees with `cubrid-worktree list`.",
-                )
+                if conflict.kind == "local_branch" and _is_adoptable_stale_review_branch(
+                    control_dir,
+                    target.name,
+                    number,
+                    canonical_url,
+                    config.repository,
+                    target.ticket,
+                    all_meta,
+                ):
+                    adopted_stale_branch = True
+                else:
+                    fix_hint = (
+                        f"Delete the branch with: git -C {control_dir} branch -D {target.name} (if safe) "
+                        f"or inspect with `cubrid-worktree list`."
+                        if conflict.kind == "local_branch"
+                        else "Inspect existing worktrees with `cubrid-worktree list`."
+                    )
+                    raise CliError(
+                        "ALREADY_EXISTS",
+                        f"Cannot create review worktree '{target.name}': {conflict.message}",
+                        fix=fix_hint,
+                    )
 
             siblings = find_ticket_siblings(worktrees, config.parent_dir, target.ticket, exclude_path=target_path)
             if not dry_run:
-                _checkout_pr_worktree(control_dir, config.repository, number, target.name, target_path)
+                old_oid: str | None = None
+                if adopted_stale_branch:
+                    old_oid = resolve_commit_oid(control_dir, f"refs/heads/{target.name}")
+                    run_git(["branch", "-D", target.name], cwd=control_dir)
+                try:
+                    _checkout_pr_worktree(control_dir, config.repository, number, target.name, target_path)
+                except CliError:
+                    if adopted_stale_branch and old_oid and not local_branch_exists(control_dir, target.name):
+                        run_git(["branch", target.name, old_oid], cwd=control_dir, allowed=(0, 128))
+                    raise
                 try:
                     set_branch_pr_url(target_path, target.name, canonical_url)
                     set_branch_role(target_path, target.name, "review")
@@ -609,6 +739,7 @@ def review_pr(
             "role": "review",
             "path": os.fspath(target_path),
             "siblings": siblings,
+            "adopted_stale_branch": adopted_stale_branch,
             "prepare": prep_result,
             "herdr": herdr_result,
             "dry_run": True,
@@ -648,6 +779,7 @@ def review_pr(
         "role": "review",
         "path": os.fspath(target_path),
         "siblings": siblings,
+        "adopted_stale_branch": adopted_stale_branch,
         "prepare": prep_result,
         "herdr": herdr_result,
         "dry_run": False,

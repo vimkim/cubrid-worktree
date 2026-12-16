@@ -903,6 +903,111 @@ class ReviewReuseSyncIntegrationTest(unittest.TestCase):
         self.assertEqual(json.loads(stderr)["error"]["code"], "NON_FAST_FORWARD")
         self.assertEqual(self._git(wt, "rev-parse", "HEAD"), local_sha)
 
+    def test_adopt_stale_orphan_review_branch_with_ticket_pr_suffix(self) -> None:
+        # Occupy CBRD-27761 with an implement worktree so review falls back to CBRD-27761-pr-9014.
+        impl_wt = self.parent / "CBRD-27761"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761", impl_wt, "develop")
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "implement")
+
+        # Leave behind an orphan review branch CBRD-27761-pr-9014 at an old commit (no worktree).
+        old_sha = self._git(self.control, "rev-parse", "develop")
+        self._git(self.control, "branch", "CBRD-27761-pr-9014", old_sha)
+        self._git(self.control, "config", "--local", "branch.CBRD-27761-pr-9014.cubrid-role", "review")
+        self._git(
+            self.control,
+            "config",
+            "--local",
+            "branch.CBRD-27761-pr-9014.pr-url",
+            "https://github.com/CUBRID/cubrid/pull/9014",
+        )
+
+        # Dry-run must preserve the orphan branch while reporting adoption.
+        dry_code, dry_out, dry_err = self._run_review(
+            "review", "9014", "--reuse", "--dry-run", "--no-prepare", "--json"
+        )
+        self.assertEqual(dry_code, 0, dry_err)
+        dry_data = json.loads(dry_out)["data"]
+        self.assertTrue(dry_data["adopted_stale_branch"])
+        self.assertEqual(dry_data["name"], "CBRD-27761-pr-9014")
+        self.assertEqual(self._git(self.control, "rev-parse", "CBRD-27761-pr-9014"), old_sha)
+        self.assertFalse((self.parent / "CBRD-27761-pr-9014").exists())
+
+        # Actual run adopts/replaces the stale branch and checks out PR 9014 head.
+        code, out, err = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertTrue(data["created"])
+        self.assertFalse(data["reused"])
+        self.assertTrue(data["adopted_stale_branch"])
+        self.assertEqual(data["name"], "CBRD-27761-pr-9014")
+        wt = self.parent / "CBRD-27761-pr-9014"
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), self.pr_v1_sha)
+
+    def test_adopt_stale_orphan_review_branch_on_ticket_name(self) -> None:
+        old_sha = self._git(self.control, "rev-parse", "develop")
+        self._git(self.control, "branch", "CBRD-27761", old_sha)
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "review")
+        self._git(
+            self.control,
+            "config",
+            "--local",
+            "branch.CBRD-27761.pr-url",
+            "https://github.com/CUBRID/cubrid/pull/9014",
+        )
+
+        code, out, err = self._run_review("review", "9014", "--no-prepare", "--json")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertTrue(data["adopted_stale_branch"])
+        self.assertEqual(data["name"], "CBRD-27761")
+        self.assertEqual(self._git(self.parent / "CBRD-27761", "rev-parse", "HEAD"), self.pr_v1_sha)
+
+    def test_adopt_unlabeled_orphan_branch_merged_into_origin_develop(self) -> None:
+        impl_wt = self.parent / "CBRD-27761"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761", impl_wt, "develop")
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "implement")
+
+        # Unlabeled branch CBRD-27761-pr-9014 at origin/develop (0 unique commits).
+        self._git(self.control, "branch", "CBRD-27761-pr-9014", "origin/develop")
+
+        code, out, err = self._run_review("review", "9014", "--no-prepare", "--json")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertTrue(data["adopted_stale_branch"])
+        self.assertEqual(data["name"], "CBRD-27761-pr-9014")
+        self.assertEqual(self._git(self.parent / "CBRD-27761-pr-9014", "rev-parse", "HEAD"), self.pr_v1_sha)
+
+    def test_refuses_orphan_implement_and_unmerged_unlabeled_branches(self) -> None:
+        impl_wt = self.parent / "CBRD-27761"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761", impl_wt, "develop")
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "implement")
+
+        # 1. Orphan implement branch CBRD-27761-pr-9014 must NEVER be adopted.
+        old_sha = self._git(self.control, "rev-parse", "develop")
+        self._git(self.control, "branch", "CBRD-27761-pr-9014", old_sha)
+        self._git(self.control, "config", "--local", "branch.CBRD-27761-pr-9014.cubrid-role", "implement")
+
+        fail1, _, err1 = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(fail1, 1)
+        self.assertEqual(json.loads(err1)["error"]["code"], "ALREADY_EXISTS")
+        self.assertEqual(self._git(self.control, "rev-parse", "CBRD-27761-pr-9014"), old_sha)
+
+        # 2. Unlabeled orphan branch with an unmerged commit NOT matching PR head must be refused.
+        tmp_wt = self.parent / ".tmp-unmerged"
+        self._git(self.control, "worktree", "add", tmp_wt, "CBRD-27761-pr-9014")
+        (tmp_wt / "unmerged.txt").write_text("unmerged\n")
+        self._git(tmp_wt, "add", "unmerged.txt")
+        self._git(tmp_wt, "commit", "-m", "unmerged local commit")
+        unmerged_sha = self._git(tmp_wt, "rev-parse", "HEAD")
+        self._git(self.control, "worktree", "remove", os.fspath(tmp_wt))
+        self._git(self.control, "config", "--local", "--unset-all", "branch.CBRD-27761-pr-9014.cubrid-role")
+
+        fail2, _, err2 = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(fail2, 1)
+        self.assertEqual(json.loads(err2)["error"]["code"], "ALREADY_EXISTS")
+        self.assertEqual(self._git(self.control, "rev-parse", "CBRD-27761-pr-9014"), unmerged_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

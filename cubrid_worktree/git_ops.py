@@ -150,7 +150,7 @@ def ensure_control_worktree(control_dir: Path, parent_dir: Path) -> Path:
     return root
 
 
-def _branch_metadata(control_dir: Path) -> dict[str, dict[str, str]]:
+def branch_metadata(control_dir: Path) -> dict[str, dict[str, str]]:
     result = run_git(
         ["config", "--local", "--get-regexp", r"^branch\..*\.(pr-url|cubrid-role)$"],
         cwd=control_dir,
@@ -171,6 +171,9 @@ def _branch_metadata(control_dir: Path) -> dict[str, dict[str, str]]:
         branch_name, attr = remainder.rsplit(".", 1)
         metadata.setdefault(branch_name, {})[attr] = value.strip()
     return metadata
+
+
+_branch_metadata = branch_metadata
 
 
 def list_worktrees(control_dir: Path) -> list[WorktreeRecord]:
