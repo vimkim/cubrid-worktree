@@ -27,6 +27,7 @@ from .naming import extract_single_ticket
 
 LEGACY_UNTICKETED_REVIEW_RE = re.compile(r"^review-noticket-pr-([1-9][0-9]*)$", re.IGNORECASE)
 PR_NUMBER_URL_RE = re.compile(r"/pull/([1-9][0-9]*)/?$")
+GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/([1-9][0-9]*)/?$", re.IGNORECASE)
 PROC_DIR = Path("/proc")
 CONFIG_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.25, 0.5)
 
@@ -477,6 +478,22 @@ def set_branch_pr_url(control_dir: Path, branch: str, pr_url: str) -> None:
     run_git(["config", "--local", "--replace-all", f"branch.{branch}.pr-url", pr_url], cwd=control_dir)
 
 
+def get_branch_base(control_dir: Path, branch: str) -> str | None:
+    result = run_git(
+        ["config", "--local", "--get", f"branch.{branch}.cubrid-base"],
+        cwd=control_dir,
+        allowed=(0, 1),
+    )
+    if result.returncode != 0:
+        return None
+    base = result.stdout.strip()
+    return base or None
+
+
+def set_branch_base(control_dir: Path, branch: str, base_ref: str) -> None:
+    run_git(["config", "--local", "--replace-all", f"branch.{branch}.cubrid-base", base_ref], cwd=control_dir)
+
+
 def add_worktree(control_dir: Path, target_path: Path, branch: str, base_ref: str) -> None:
     with control_repo_lock(control_dir):
         run_git(
@@ -484,6 +501,7 @@ def add_worktree(control_dir: Path, target_path: Path, branch: str, base_ref: st
             cwd=control_dir,
         )
         set_branch_role(control_dir, branch, "implement")
+        set_branch_base(control_dir, branch, base_ref)
 
 
 def add_worktree_existing_branch(control_dir: Path, target_path: Path, branch: str) -> str:
@@ -1042,6 +1060,64 @@ def _reset_workenv(worktree: Path, env: Mapping[str, str]) -> str | None:
     return None
 
 
+def _parse_github_pr_url(pr_url: str) -> tuple[str, int] | None:
+    match = GITHUB_PR_URL_RE.match(pr_url.strip())
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def _check_branch_safe_to_delete(control_dir: Path, record: WorktreeRecord) -> tuple[str, str] | None:
+    if not record.branch:
+        return None
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add_candidate(ref: str | None) -> None:
+        if ref:
+            stripped = ref.strip()
+            if stripped and stripped not in seen:
+                seen.add(stripped)
+                candidates.append(stripped)
+
+    add_candidate(get_branch_base(control_dir, record.branch))
+
+    upstream_res = run_git(
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{record.branch}@{{upstream}}"],
+        cwd=control_dir,
+        allowed=(0, 1, 128),
+    )
+    if upstream_res.returncode == 0:
+        add_candidate(upstream_res.stdout)
+
+    for fallback_ref in ("origin/develop", "origin/HEAD", "origin/main", "origin/master"):
+        add_candidate(fallback_ref)
+
+    for target_ref in candidates:
+        if resolve_commit_oid(control_dir, target_ref) is None:
+            continue
+        audit = classify_branch_merged(control_dir, record.branch, target_ref)
+        if audit["merged"]:
+            return target_ref, str(audit["merge_kind"] or "merged")
+
+    if record.role == "review" and record.pr_url:
+        parsed = _parse_github_pr_url(record.pr_url)
+        if parsed is not None:
+            repo, pr_num = parsed
+            pr_ref = f"refs/pull/{pr_num}/head"
+            remote = resolve_pr_remote(control_dir, repo)
+            ls_res = run_git(["ls-remote", "--", remote, pr_ref], cwd=control_dir, allowed=(0, 1, 128))
+            if ls_res.returncode == 0:
+                first_line = next((line.strip() for line in ls_res.stdout.splitlines() if line.strip()), "")
+                remote_oid = first_line.split()[0] if first_line else ""
+                branch_oid = resolve_commit_oid(control_dir, record.branch)
+                if remote_oid and branch_oid and remote_oid == branch_oid:
+                    return pr_ref, "pr-head-match"
+
+    return None
+
+
 def delete_worktree(
     control_dir: Path,
     record: WorktreeRecord,
@@ -1278,6 +1354,11 @@ def delete_worktree(
         else:
             flag = "-D" if force else "-d"
             branch_result = run_git(["branch", flag, record.branch], cwd=control_dir, allowed=(0, 1))
+            safe_match: tuple[str, str] | None = None
+            if branch_result.returncode != 0 and not force:
+                safe_match = _check_branch_safe_to_delete(control_dir, record)
+                if safe_match is not None:
+                    branch_result = run_git(["branch", "-D", record.branch], cwd=control_dir, allowed=(0, 1))
             if branch_result.returncode != 0:
                 detail = (branch_result.stderr or branch_result.stdout).strip()
                 raise CliError(
@@ -1298,6 +1379,9 @@ def delete_worktree(
                 "status": "deleted",
                 "force": force,
             }
+            if safe_match is not None:
+                branch_deletion["merged_into"] = safe_match[0]
+                branch_deletion["merge_kind"] = safe_match[1]
 
     return {
         "action": "delete",

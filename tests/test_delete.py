@@ -486,6 +486,108 @@ class DeleteWorktreeTest(unittest.TestCase):
         self.assertEqual(p_code, 0, p_err)
         self.assertEqual(p_out.strip(), f"CBRD-207\tCBRD-207\timplement\t{wt2}")
 
+    def test_delete_branch_succeeds_when_control_develop_is_behind_recorded_base_or_origin(self) -> None:
+        # Advance upstream origin/develop while leaving control's local develop branch stale.
+        (self.seed / "upstream.txt").write_text("newer upstream\n")
+        self._git(self.seed, "add", "upstream.txt")
+        self._git(self.seed, "commit", "-m", "advance origin develop")
+        self._git(self.seed, "push", "origin", "develop")
+        newer_sha = self._git(self.seed, "rev-parse", "HEAD").stdout.strip()
+        self._git(self.control, "fetch", "origin", "develop")
+
+        # Also create an alternate base branch on origin not in local develop.
+        self._git(self.seed, "checkout", "-b", "release/11.4")
+        (self.seed / "rel.txt").write_text("11.4\n")
+        self._git(self.seed, "add", "rel.txt")
+        self._git(self.seed, "commit", "-m", "release 11.4")
+        self._git(self.seed, "push", "-u", "origin", "release/11.4")
+        self._git(self.seed, "checkout", "develop")
+
+        # 1. Branch created with --base <newer commit> (with cubrid-base recorded).
+        c1, _, e1 = self._run_cli("create", "CBRD-301", "--base", newer_sha, "--no-prepare", "--json")
+        self.assertEqual(c1, 0, e1)
+        d1_code, d1_out, d1_err = self._run_cli("delete", "CBRD-301", "--delete-branch", "--json")
+        self.assertEqual(d1_code, 0, d1_err)
+        d1_data = json.loads(d1_out)["data"]["branch_deletion"]
+        self.assertTrue(d1_data["deleted"])
+        self.assertFalse(d1_data["force"])
+        self.assertEqual(d1_data["merged_into"], newer_sha)
+        self.assertEqual(d1_data["merge_kind"], "same-commit")
+
+        # 2. Branch created from origin/release/11.4.
+        c2, _, e2 = self._run_cli("create", "CBRD-302", "--base", "origin/release/11.4", "--no-prepare", "--json")
+        self.assertEqual(c2, 0, e2)
+        d2_code, d2_out, d2_err = self._run_cli("delete", "CBRD-302", "--delete-branch", "--json")
+        self.assertEqual(d2_code, 0, d2_err)
+        d2_data = json.loads(d2_out)["data"]["branch_deletion"]
+        self.assertTrue(d2_data["deleted"])
+        self.assertEqual(d2_data["merged_into"], "origin/release/11.4")
+
+        # 3. Pre-existing branch without cubrid-base config whose tip is in origin/develop.
+        c3, _, e3 = self._run_cli("create", "CBRD-303", "--no-prepare", "--json")
+        self.assertEqual(c3, 0, e3)
+        self._git(self.control, "config", "--local", "--unset-all", "branch.CBRD-303.cubrid-base")
+        d3_code, d3_out, d3_err = self._run_cli("delete", "CBRD-303", "--delete-branch", "--json")
+        self.assertEqual(d3_code, 0, d3_err)
+        d3_data = json.loads(d3_out)["data"]["branch_deletion"]
+        self.assertTrue(d3_data["deleted"])
+        self.assertEqual(d3_data["merged_into"], "origin/develop")
+
+    def test_delete_branch_allows_review_branch_matching_pr_head_and_blocks_extra_local_commits(self) -> None:
+        # Publish a PR head on origin that is NOT merged into develop.
+        self._git(self.seed, "checkout", "-b", "pr-9014")
+        (self.seed / "pr9014.txt").write_text("pr content\n")
+        self._git(self.seed, "add", "pr9014.txt")
+        self._git(self.seed, "commit", "-m", "pr 9014")
+        pr_sha = self._git(self.seed, "rev-parse", "HEAD").stdout.strip()
+        self._git(self.seed, "push", "origin", f"{pr_sha}:refs/pull/9014/head")
+        self._git(self.seed, "checkout", "develop")
+
+        # Set up review worktree at pr_sha.
+        self._git(self.control, "fetch", "origin", "refs/pull/9014/head")
+        wt1 = self.parent / "CBRD-27761"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761", wt1, "FETCH_HEAD")
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "review")
+        self._git(
+            self.control,
+            "config",
+            "--local",
+            "branch.CBRD-27761.pr-url",
+            "https://github.com/CUBRID/cubrid/pull/9014",
+        )
+
+        ok_code, ok_out, ok_err = self._run_cli("delete", "CBRD-27761", "--delete-branch", "--json")
+        self.assertEqual(ok_code, 0, ok_err)
+        ok_data = json.loads(ok_out)["data"]["branch_deletion"]
+        self.assertTrue(ok_data["deleted"])
+        self.assertFalse(ok_data["force"])
+        self.assertEqual(ok_data["merged_into"], "refs/pull/9014/head")
+        self.assertEqual(ok_data["merge_kind"], "pr-head-match")
+
+        # Review branch with an extra local commit beyond refs/pull/9014/head must STILL refuse deletion.
+        wt2 = self.parent / "CBRD-27761-extra"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761-extra", wt2, pr_sha)
+        self._git(self.control, "config", "--local", "branch.CBRD-27761-extra.cubrid-role", "review")
+        self._git(
+            self.control,
+            "config",
+            "--local",
+            "branch.CBRD-27761-extra.pr-url",
+            "https://github.com/CUBRID/cubrid/pull/9014",
+        )
+        (wt2 / "extra.txt").write_text("local review note\n")
+        self._git(wt2, "add", "extra.txt")
+        self._git(wt2, "commit", "-m", "extra local commit")
+
+        fail_code, fail_out, fail_err = self._run_cli("delete", "CBRD-27761-extra", "--delete-branch", "--json")
+        self.assertEqual(fail_code, 1)
+        self.assertEqual(fail_out, "")
+        self.assertEqual(json.loads(fail_err)["error"]["code"], "BRANCH_DELETE_FAILED")
+        self.assertEqual(
+            self._git(self.control, "show-ref", "--verify", "--quiet", "refs/heads/CBRD-27761-extra", check=False).returncode,
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
