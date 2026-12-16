@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Config
+from .config import Config, is_engine_repository
 from .errors import CliError, SelectionCancelled
 from .git_ops import (
     CONFIG_LOCK_RETRY_DELAYS,
@@ -536,12 +536,13 @@ def _sync_reused_review_worktree(
                 fix=f"Inspect local commits in '{existing.path}' or reset manually if intended.",
             )
 
-    after_top = set(discover_direct_submodule_paths(existing.path))
-    to_update = [p for p in sub_info["populated"] if p in after_top]
     submodules_updated: list[str] = []
-    if to_update:
-        run_git(["submodule", "update", "--init", "--", *to_update], cwd=existing.path)
-        submodules_updated = to_update
+    if is_engine_repository(repository):
+        after_top = set(discover_direct_submodule_paths(existing.path))
+        to_update = [p for p in sub_info["populated"] if p in after_top]
+        if to_update:
+            run_git(["submodule", "update", "--init", "--", *to_update], cwd=existing.path)
+            submodules_updated = to_update
 
     return {
         "status": sync_status,
@@ -551,6 +552,23 @@ def _sync_reused_review_worktree(
         "after": target_oid,
         "submodules_updated": submodules_updated,
     }
+
+
+def _prepare_review_worktree(
+    config: Config,
+    target_path: Path,
+    *,
+    prepare: bool,
+    dry_run: bool,
+    check_already_prepared: bool = False,
+) -> dict[str, Any]:
+    if not prepare:
+        return {"status": "skipped", "reason": "disabled"}
+    if not is_engine_repository(config.repository):
+        return {"status": "skipped", "reason": f"non-engine repository ({config.repository})"}
+    if check_already_prepared and is_worktree_prepared(target_path):
+        return {"status": "skipped", "reason": "already prepared"}
+    return run_prepare(config, target_path, dry_run=dry_run)
 
 
 def review_pr(
@@ -661,10 +679,12 @@ def review_pr(
                     ) from exc
 
     if existing is not None:
-        prep_result = (
-            {"status": "skipped", "reason": "already prepared"}
-            if (not prepare or is_worktree_prepared(existing.path))
-            else run_prepare(config, existing.path, dry_run=dry_run)
+        prep_result = _prepare_review_worktree(
+            config,
+            existing.path,
+            prepare=prepare,
+            dry_run=dry_run,
+            check_already_prepared=True,
         )
         resolved_ticket = existing.ticket or ticket
         space_label = review_space_label(number, ticket=resolved_ticket)
@@ -705,10 +725,11 @@ def review_pr(
 
     assert target is not None and target_path is not None
     if dry_run:
-        prep_result = (
-            run_prepare(config, target_path, dry_run=True)
-            if prepare
-            else {"status": "skipped", "reason": "disabled"}
+        prep_result = _prepare_review_worktree(
+            config,
+            target_path,
+            prepare=prepare,
+            dry_run=True,
         )
         herdr_result = (
             open_review_in_herdr(
@@ -745,10 +766,11 @@ def review_pr(
             "dry_run": True,
         }
 
-    prep_result = (
-        run_prepare(config, target_path, dry_run=False)
-        if prepare
-        else {"status": "skipped", "reason": "disabled"}
+    prep_result = _prepare_review_worktree(
+        config,
+        target_path,
+        prepare=prepare,
+        dry_run=False,
     )
     herdr_result = (
         open_review_in_herdr(

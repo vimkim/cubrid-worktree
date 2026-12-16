@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .config import Config
+from .config import Config, is_engine_repository
 from .errors import CliError
 
 
@@ -34,6 +34,11 @@ def is_worktree_prepared(target_path: Path) -> bool:
 
 
 def run_prepare(config: Config, target_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    if not is_engine_repository(config.repository):
+        return {
+            "status": "skipped",
+            "reason": f"non-engine repository ({config.repository})",
+        }
     cmd = prepare_command(config, target_path)
     if cmd is None:
         return {

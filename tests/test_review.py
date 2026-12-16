@@ -136,10 +136,11 @@ class ReviewWorkflowTest(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
         if command[:3] == ["gh", "pr", "view"]:
             number = int(command[3].rsplit("/", 1)[-1])
+            repo = command[command.index("--repo") + 1] if "--repo" in command else "CUBRID/cubrid"
             metadata = {
                 "number": number,
                 "title": self.pr_titles[number],
-                "url": f"https://github.com/CUBRID/cubrid/pull/{number}",
+                "url": f"https://github.com/{repo}/pull/{number}",
             }
             return subprocess.CompletedProcess(command, 0, json.dumps(metadata), "")
         if command[:3] == ["gh", "pr", "checkout"]:
@@ -690,6 +691,52 @@ class ReviewWorkflowTest(unittest.TestCase):
                 run_real_git(control, "config", "--local", "--get", "branch.CBRD-27326.pr-url").stdout.strip(),
                 "https://github.com/CUBRID/cubrid/pull/8973",
             )
+
+    def test_testcase_repo_review_skips_prepare_build_and_submodules(self) -> None:
+        self.pr_titles[5314] = "[CBRD-28107] Add testcase for OOS"
+        repo = "CUBRID/cubrid-testcases-private-ex"
+
+        # 1. Dry-run skips prepare-build
+        dry_code, dry_out, dry_err = self._run_cli("review", "5314", "--repo", repo, "--dry-run", "--json")
+        self.assertEqual(dry_code, 0, dry_err)
+        dry_data = json.loads(dry_out)["data"]
+        self.assertEqual(
+            dry_data["prepare"],
+            {"status": "skipped", "reason": f"non-engine repository ({repo})"},
+        )
+        self.assertFalse(any(cmd[0] == "just" for cmd, _ in self.calls))
+
+        # 2. Fresh checkout skips prepare-build
+        self.calls.clear()
+        code, out, err = self._run_cli("review", "5314", "--repo", repo, "--json")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertEqual(
+            data["prepare"],
+            {"status": "skipped", "reason": f"non-engine repository ({repo})"},
+        )
+        self.assertFalse(any(cmd[0] == "just" for cmd, _ in self.calls))
+
+        # 3. Reuse skips prepare-build and submodule update
+        self.calls.clear()
+        reuse_code, reuse_out, reuse_err = self._run_cli("review", "5314", "--repo", repo, "--reuse", "--json")
+        self.assertEqual(reuse_code, 0, reuse_err)
+        reuse_data = json.loads(reuse_out)["data"]
+        self.assertEqual(
+            reuse_data["prepare"],
+            {"status": "skipped", "reason": f"non-engine repository ({repo})"},
+        )
+        self.assertEqual(reuse_data["sync"]["submodules_updated"], [])
+        self.assertFalse(any(cmd[0] == "just" for cmd, _ in self.calls))
+        self.assertFalse(any(cmd[:3] == ["git", "submodule", "update"] for cmd, _ in self.calls))
+
+    def test_engine_repo_review_still_runs_prepare_build(self) -> None:
+        self.calls.clear()
+        code, out, err = self._run_cli("review", "7887", "--repo", "CUBRID/cubrid", "--json")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        self.assertEqual(data["prepare"]["status"], "prepared")
+        self.assertTrue(any(cmd[0] == "just" for cmd, _ in self.calls))
 
 
 class ReviewReuseSyncIntegrationTest(unittest.TestCase):

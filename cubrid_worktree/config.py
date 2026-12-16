@@ -18,6 +18,12 @@ class Config:
     review_candidates_cmd: str | None
 
 
+def is_engine_repository(repository: str) -> bool:
+    """Return True when OWNER/REPO refers to the CUBRID engine repository."""
+    repo_name = repository.rsplit("/", 1)[-1].strip().casefold()
+    return repo_name == "cubrid"
+
+
 def _env_nonempty(env: Mapping[str, str], *names: str) -> str | None:
     for name in names:
         value = env.get(name, "").strip()
