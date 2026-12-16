@@ -111,6 +111,29 @@ class ReviewWorkflowTest(unittest.TestCase):
             branch_name, attr = rem.rsplit(".", 1)
             self.branches.setdefault(branch_name, {})[attr] = val
             return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "ls-files", "--stage"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "remote", "-v"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                "origin\thttps://github.com/CUBRID/cubrid (fetch)\norigin\thttps://github.com/CUBRID/cubrid (push)\n",
+                "",
+            )
+        if command[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["git", "rev-parse", "--verify", "--quiet"]:
+            return subprocess.CompletedProcess(command, 0, "deadbeef\n", "")
+        if command[:3] == ["git", "merge-base", "--is-ancestor"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["git", "merge"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["git", "reset"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "submodule", "update"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
         if command[:3] == ["gh", "pr", "view"]:
             number = int(command[3].rsplit("/", 1)[-1])
             metadata = {
@@ -667,6 +690,218 @@ class ReviewWorkflowTest(unittest.TestCase):
                 run_real_git(control, "config", "--local", "--get", "branch.CBRD-27326.pr-url").stdout.strip(),
                 "https://github.com/CUBRID/cubrid/pull/8973",
             )
+
+
+class ReviewReuseSyncIntegrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required")
+        self.git = git
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.parent = self.root / "cb"
+        self.parent.mkdir()
+        self.remote = self.root / "origin.git"
+        self.seed = self.root / "seed"
+        self.control = self.parent / "develop"
+        self.sub_remote = self.root / "cubrid-cci.git"
+        self.sub_seed = self.root / "cubrid-cci-seed"
+        self.env = {
+            "HOME": os.fspath(self.root / "home"),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_0": "always",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "CUBRID_WORKTREE_CONTROL_DIR": os.fspath(self.control),
+            "CUBRID_WORKTREE_PARENT": os.fspath(self.parent),
+            "HERDR_ENV": "0",
+        }
+        (self.root / "home").mkdir()
+
+        # Submodule bare remote + initial commit
+        self._git(self.root, "init", "--bare", "--initial-branch=main", self.sub_remote)
+        self._git(self.root, "clone", self.sub_remote, self.sub_seed)
+        (self.sub_seed / "cci.txt").write_text("v1\n")
+        self._git(self.sub_seed, "add", ".")
+        self._git(self.sub_seed, "commit", "-m", "cci v1")
+        self._git(self.sub_seed, "push", "-u", "origin", "main")
+
+        # Main bare remote + initial commit + submodule
+        self._git(self.root, "init", "--bare", "--initial-branch=develop", self.remote)
+        self._git(self.root, "clone", self.remote, self.seed)
+        (self.seed / "README.md").write_text("base\n")
+        self._git(self.seed, "add", ".")
+        self._git(self.seed, "commit", "-m", "base")
+        self._git(self.seed, "submodule", "add", os.fspath(self.sub_remote), "cubrid-cci")
+        self._git(self.seed, "commit", "-m", "add cubrid-cci")
+        self._git(self.seed, "push", "-u", "origin", "develop")
+
+        # Control checkout
+        self._git(self.root, "clone", self.remote, self.control)
+
+        # PR 9014 initial commit
+        self._git(self.seed, "checkout", "-b", "pr-9014")
+        (self.seed / "feature.txt").write_text("pr v1\n")
+        self._git(self.seed, "add", "feature.txt")
+        self._git(self.seed, "commit", "-m", "pr v1")
+        self.pr_v1_sha = self._git(self.seed, "rev-parse", "HEAD")
+        self._git(self.seed, "push", "origin", f"{self.pr_v1_sha}:refs/pull/9014/head")
+        self._git(self.seed, "checkout", "develop")
+
+    def _git(self, cwd: Path, *args: object) -> str:
+        return subprocess.run(
+            [self.git, "-C", os.fspath(cwd), *map(str, args)],
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _run_review(self, *argv: str, pr_title: str = "[CBRD-27761] Fix review reuse") -> tuple[int, str, str]:
+        real_run = subprocess.run
+
+        def selective_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[:3] == ["gh", "pr", "view"]:
+                number = int(command[3].rsplit("/", 1)[-1])
+                payload = {
+                    "number": number,
+                    "title": pr_title,
+                    "url": f"https://github.com/CUBRID/cubrid/pull/{number}",
+                }
+                return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+            if command[:3] == ["gh", "pr", "checkout"]:
+                number = int(command[3])
+                target = Path(command[command.index("--worktree") + 1])
+                branch = command[command.index("--branch") + 1]
+                self._git(self.control, "fetch", "origin", f"refs/pull/{number}/head")
+                self._git(self.control, "worktree", "add", "-b", branch, target, "FETCH_HEAD")
+                return subprocess.CompletedProcess(command, 0, "", "")
+            merged_kwargs = dict(kwargs)
+            merged_kwargs.setdefault("env", self.env)
+            return real_run(command, **merged_kwargs)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=selective_run),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(list(argv), env=self.env)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_reuse_fast_forwards_review_worktree_and_syncs_populated_submodule(self) -> None:
+        code1, _, err1 = self._run_review("review", "9014", "--no-prepare", "--json")
+        self.assertEqual(code1, 0, err1)
+        wt = self.parent / "CBRD-27761"
+        self._git(wt, "submodule", "update", "--init", "cubrid-cci")
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), self.pr_v1_sha)
+        self.assertEqual((wt / "cubrid-cci" / "cci.txt").read_text(), "v1\n")
+
+        # Advance submodule and PR 9014 head on upstream.
+        (self.sub_seed / "cci.txt").write_text("v2\n")
+        self._git(self.sub_seed, "add", "cci.txt")
+        self._git(self.sub_seed, "commit", "-m", "cci v2")
+        self._git(self.sub_seed, "push", "origin", "main")
+        sub_v2_sha = self._git(self.sub_seed, "rev-parse", "HEAD")
+
+        self._git(self.seed, "checkout", "pr-9014")
+        self._git(self.seed / "cubrid-cci", "fetch", "origin", "main")
+        self._git(self.seed / "cubrid-cci", "checkout", sub_v2_sha)
+        (self.seed / "feature.txt").write_text("pr v2\n")
+        self._git(self.seed, "add", "feature.txt", "cubrid-cci")
+        self._git(self.seed, "commit", "-m", "pr v2 with submodule bump")
+        pr_v2_sha = self._git(self.seed, "rev-parse", "HEAD")
+        self._git(self.seed, "push", "origin", f"{pr_v2_sha}:refs/pull/9014/head")
+
+        # Dry run must not mutate HEAD or submodule.
+        dry_code, dry_out, dry_err = self._run_review("review", "9014", "--reuse", "--dry-run", "--no-prepare", "--json")
+        self.assertEqual(dry_code, 0, dry_err)
+        dry_data = json.loads(dry_out)["data"]
+        self.assertEqual(dry_data["sync"]["status"], "dry_run")
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), self.pr_v1_sha)
+
+        # Actual --reuse fast-forwards branch and updates populated submodule.
+        code2, out2, err2 = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code2, 0, err2)
+        data2 = json.loads(out2)["data"]
+        self.assertTrue(data2["reused"])
+        self.assertEqual(data2["sync"]["status"], "fast_forwarded")
+        self.assertEqual(data2["sync"]["before"], self.pr_v1_sha)
+        self.assertEqual(data2["sync"]["after"], pr_v2_sha)
+        self.assertEqual(data2["sync"]["submodules_updated"], ["cubrid-cci"])
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), pr_v2_sha)
+        self.assertEqual((wt / "feature.txt").read_text(), "pr v2\n")
+        self.assertEqual((wt / "cubrid-cci" / "cci.txt").read_text(), "v2\n")
+        self.assertEqual(self._git(wt / "cubrid-cci", "rev-parse", "HEAD"), sub_v2_sha)
+
+    def test_reuse_resets_force_pushed_review_branch(self) -> None:
+        code1, _, err1 = self._run_review("review", "9014", "--no-prepare", "--json")
+        self.assertEqual(code1, 0, err1)
+        wt = self.parent / "CBRD-27761"
+
+        # Force-push rewritten PR branch.
+        self._git(self.seed, "checkout", "develop")
+        self._git(self.seed, "checkout", "-b", "pr-9014-rewritten")
+        (self.seed / "feature.txt").write_text("rewritten\n")
+        self._git(self.seed, "add", "feature.txt")
+        self._git(self.seed, "commit", "-m", "rewritten pr")
+        rewritten_sha = self._git(self.seed, "rev-parse", "HEAD")
+        self._git(self.seed, "push", "--force", "origin", f"{rewritten_sha}:refs/pull/9014/head")
+
+        code2, out2, err2 = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code2, 0, err2)
+        data2 = json.loads(out2)["data"]
+        self.assertEqual(data2["sync"]["status"], "reset")
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), rewritten_sha)
+        self.assertEqual((wt / "feature.txt").read_text(), "rewritten\n")
+
+    def test_reuse_refuses_dirty_worktree_and_dirty_submodule(self) -> None:
+        code1, _, err1 = self._run_review("review", "9014", "--no-prepare", "--json")
+        self.assertEqual(code1, 0, err1)
+        wt = self.parent / "CBRD-27761"
+        self._git(wt, "submodule", "update", "--init", "cubrid-cci")
+
+        (wt / "notes.tmp").write_text("dirty\n")
+        fail_wt_code, _, fail_wt_err = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(fail_wt_code, 1)
+        self.assertEqual(json.loads(fail_wt_err)["error"]["code"], "DIRTY_WORKTREE")
+        (wt / "notes.tmp").unlink()
+
+        (wt / "cubrid-cci" / "subdirty.tmp").write_text("dirty\n")
+        fail_sub_code, _, fail_sub_err = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(fail_sub_code, 1)
+        self.assertEqual(json.loads(fail_sub_err)["error"]["code"], "DIRTY_SUBMODULE")
+
+    def test_reuse_refuses_diverged_non_review_worktree(self) -> None:
+        # Simulate an implement worktree whose pr-url matches PR 9014, with a local diverged commit.
+        wt = self.parent / "CBRD-27761"
+        self._git(self.control, "worktree", "add", "-b", "CBRD-27761", wt, "develop")
+        (wt / "local.txt").write_text("local impl commit\n")
+        self._git(wt, "add", "local.txt")
+        self._git(wt, "commit", "-m", "local impl commit")
+        local_sha = self._git(wt, "rev-parse", "HEAD")
+        self._git(self.control, "config", "--local", "branch.CBRD-27761.cubrid-role", "implement")
+        self._git(
+            self.control,
+            "config",
+            "--local",
+            "branch.CBRD-27761.pr-url",
+            "https://github.com/CUBRID/cubrid/pull/9014",
+        )
+
+        code, _, stderr = self._run_review("review", "9014", "--reuse", "--no-prepare", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"]["code"], "NON_FAST_FORWARD")
+        self.assertEqual(self._git(wt, "rev-parse", "HEAD"), local_sha)
 
 
 if __name__ == "__main__":

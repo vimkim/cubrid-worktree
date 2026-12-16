@@ -20,13 +20,18 @@ from .git_ops import (
     CONFIG_LOCK_RETRY_DELAYS,
     WorktreeRecord,
     control_repo_lock,
+    discover_direct_submodule_paths,
     exact_conflict_error,
     find_existing_pr_worktree,
     find_ticket_siblings,
+    git_status_porcelain,
+    inspect_worktree_submodules,
     is_git_config_lock_error,
     is_target_occupied,
     list_worktrees,
     local_branch_exists,
+    resolve_commit_oid,
+    resolve_pr_remote,
     run_git,
     set_branch_pr_url,
     set_branch_role,
@@ -359,6 +364,103 @@ def _checkout_pr_worktree(
             raise
 
 
+def _sync_reused_review_worktree(
+    control_dir: Path,
+    existing: WorktreeRecord,
+    number: int,
+    repository: str,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    if existing.prunable or not existing.path.exists():
+        raise CliError(
+            "WORKTREE_MISSING_DIR",
+            f"Registered review worktree directory is missing on disk: {existing.path}",
+            fix=f"Prune stale worktree metadata with: git -C {control_dir} worktree prune",
+        )
+    pr_ref = f"refs/pull/{number}/head"
+    if dry_run:
+        return {"status": "dry_run", "ref": pr_ref}
+
+    super_status = git_status_porcelain(existing.path, ignore_submodules="all")
+    sub_info = inspect_worktree_submodules(existing.path)
+    if sub_info["broken"]:
+        broken_names = ", ".join(item["path"] for item in sub_info["broken"])
+        raise CliError(
+            "SUBMODULE_STATUS_FAILED",
+            f"Cannot inspect submodule state in '{existing.path}': {broken_names}",
+            fix="Repair the submodule checkout or clean it before reusing.",
+            details={"broken_submodules": sub_info["broken"]},
+        )
+    if sub_info["dirty"]:
+        dirty_names = ", ".join(item["path"] for item in sub_info["dirty"])
+        raise CliError(
+            "DIRTY_SUBMODULE",
+            f"Refusing to update reused review worktree '{existing.path}': dirty submodule(s): {dirty_names}.",
+            fix="Commit, stash, or clean the listed submodule(s) before reusing.",
+            details={"dirty_submodules": sub_info["dirty"]},
+        )
+    if super_status:
+        raise CliError(
+            "DIRTY_WORKTREE",
+            f"Refusing to update reused review worktree '{existing.path}' ({len(super_status)} uncommitted/untracked change(s)).",
+            fix="Commit, stash, or clean local changes before reusing.",
+            details={"status": super_status[:20], "total_changes": len(super_status)},
+        )
+
+    remote = resolve_pr_remote(control_dir, repository)
+    run_git(["fetch", "--", remote, pr_ref], cwd=existing.path)
+
+    before_oid = resolve_commit_oid(existing.path, "HEAD")
+    target_oid = resolve_commit_oid(existing.path, "FETCH_HEAD")
+    if before_oid is None or target_oid is None:
+        raise CliError(
+            "GIT_FAILED",
+            f"Could not resolve HEAD or FETCH_HEAD for PR #{number} in {existing.path}.",
+            fix="Inspect the repository and remote PR refs.",
+        )
+
+    if before_oid == target_oid:
+        sync_status = "up_to_date"
+    else:
+        ancestor = run_git(
+            ["merge-base", "--is-ancestor", before_oid, target_oid],
+            cwd=existing.path,
+            allowed=(0, 1),
+        )
+        if ancestor.returncode == 0:
+            if existing.branch:
+                run_git(["merge", "--ff-only", target_oid], cwd=existing.path)
+            else:
+                run_git(["checkout", "--detach", target_oid], cwd=existing.path)
+            sync_status = "fast_forwarded"
+        elif existing.role == "review":
+            run_git(["reset", "--hard", target_oid], cwd=existing.path)
+            sync_status = "reset"
+        else:
+            raise CliError(
+                "NON_FAST_FORWARD",
+                f"Cannot fast-forward non-review worktree '{existing.path}' from {before_oid[:12]} to PR #{number} head {target_oid[:12]}.",
+                fix=f"Inspect local commits in '{existing.path}' or reset manually if intended.",
+            )
+
+    after_top = set(discover_direct_submodule_paths(existing.path))
+    to_update = [p for p in sub_info["populated"] if p in after_top]
+    submodules_updated: list[str] = []
+    if to_update:
+        run_git(["submodule", "update", "--init", "--", *to_update], cwd=existing.path)
+        submodules_updated = to_update
+
+    return {
+        "status": sync_status,
+        "remote": remote,
+        "ref": pr_ref,
+        "before": before_oid,
+        "after": target_oid,
+        "submodules_updated": submodules_updated,
+    }
+
+
 def review_pr(
     pr_selector: str,
     config: Config,
@@ -379,6 +481,7 @@ def review_pr(
     target = None
     target_path: Path | None = None
     siblings: list[dict[str, str]] = []
+    sync_result: dict[str, Any] | None = None
 
     lock_ctx = nullcontext() if dry_run else control_repo_lock(control_dir)
     with lock_ctx:
@@ -391,6 +494,13 @@ def review_pr(
                     f"Review worktree for PR #{number} already exists at {existing.path} (branch: {existing.branch or 'detached'}).",
                     fix=f"Pass --reuse or run: cubrid-worktree open {existing.path.name}",
                 )
+            sync_result = _sync_reused_review_worktree(
+                control_dir,
+                existing,
+                number,
+                config.repository,
+                dry_run=dry_run,
+            )
             siblings = find_ticket_siblings(worktrees, config.parent_dir, existing.ticket, exclude_path=existing.path)
         else:
             target = choose_review_target(
@@ -457,6 +567,7 @@ def review_pr(
             "role": existing.role or "review",
             "path": os.fspath(existing.path),
             "siblings": siblings,
+            "sync": sync_result,
             "prepare": prep_result,
             "herdr": herdr_result,
             "dry_run": dry_run,

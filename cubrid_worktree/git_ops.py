@@ -408,6 +408,44 @@ def configured_remotes(control_dir: Path) -> set[str]:
     return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
+def _normalize_remote_repo_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if cleaned.casefold().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.rstrip("/").casefold()
+
+
+def resolve_pr_remote(control_dir: Path, repository: str) -> str:
+    result = run_git(["remote", "-v"], cwd=control_dir, allowed=(0, 1))
+    repo_suffix = repository.strip().casefold()
+    remotes: set[str] = set()
+    matched_fetch: str | None = None
+    matched_any: str | None = None
+
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name, url = parts[0], parts[1]
+            role = parts[2] if len(parts) > 2 else ""
+            remotes.add(name)
+            norm = _normalize_remote_repo_url(url)
+            if norm.endswith(f"/{repo_suffix}") or norm.endswith(f":{repo_suffix}"):
+                if role == "(fetch)" and matched_fetch is None:
+                    matched_fetch = name
+                elif matched_any is None:
+                    matched_any = name
+
+    if matched_fetch is not None:
+        return matched_fetch
+    if matched_any is not None:
+        return matched_any
+    if not remotes or "origin" in remotes:
+        return "origin"
+    return sorted(remotes)[0]
+
+
 def fetch_base_if_remote(control_dir: Path, base_ref: str) -> dict[str, Any]:
     if "/" not in base_ref:
         return {"status": "skipped", "reason": "local ref", "ref": base_ref}
@@ -461,7 +499,7 @@ def add_worktree_existing_branch(control_dir: Path, target_path: Path, branch: s
         return "implement"
 
 
-def _resolve_commit_oid(control_dir: Path, ref: str) -> str | None:
+def resolve_commit_oid(control_dir: Path, ref: str) -> str | None:
     stripped = ref.strip()
     if not stripped:
         return None
@@ -474,6 +512,9 @@ def _resolve_commit_oid(control_dir: Path, ref: str) -> str | None:
         return None
     oid = result.stdout.strip()
     return oid or None
+
+
+_resolve_commit_oid = resolve_commit_oid
 
 
 def _resolve_tree_oid(control_dir: Path, commit_oid: str) -> str | None:
@@ -809,8 +850,11 @@ def _empty_directory(directory: Path) -> None:
             child.unlink()
 
 
-def git_status_porcelain(repo_dir: Path) -> list[str]:
-    result = run_git(["status", "--porcelain=v1", "--untracked-files=all"], cwd=repo_dir)
+def git_status_porcelain(repo_dir: Path, *, ignore_submodules: str | None = None) -> list[str]:
+    cmd = ["status", "--porcelain=v1", "--untracked-files=all"]
+    if ignore_submodules:
+        cmd.append(f"--ignore-submodules={ignore_submodules}")
+    result = run_git(cmd, cwd=repo_dir)
     return [line for line in result.stdout.splitlines() if line]
 
 
@@ -829,7 +873,7 @@ def _normalize_submodule_relpath(raw: str, repo_dir: Path) -> str | None:
     return rel.as_posix()
 
 
-def _discover_direct_submodule_paths(repo_dir: Path) -> list[str]:
+def discover_direct_submodule_paths(repo_dir: Path) -> list[str]:
     paths: set[str] = set()
     gitmodules = repo_dir / ".gitmodules"
     if gitmodules.is_file() and not gitmodules.is_symlink():
@@ -864,6 +908,9 @@ def _discover_direct_submodule_paths(repo_dir: Path) -> list[str]:
                     paths.add(norm)
 
     return sorted(paths)
+
+
+_discover_direct_submodule_paths = discover_direct_submodule_paths
 
 
 def inspect_worktree_submodules(worktree_path: Path) -> dict[str, Any]:

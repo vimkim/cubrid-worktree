@@ -719,6 +719,9 @@ def _format_human(data: dict[str, Any]) -> str:
         lines.append(f"Role: {data['role']}")
     if data.get("pr_url"):
         lines.append(f"PR: {data['pr_url']}")
+    sync = data.get("sync") or {}
+    if isinstance(sync, dict) and sync.get("status"):
+        lines.append(f"Sync: {sync['status']}")
     prep = data.get("prepare") or {}
     if prep.get("status"):
         lines.append(f"Prepare: {prep['status']}")
