@@ -791,7 +791,10 @@ class _UsageArgumentParser(argparse.ArgumentParser):
 
 
 def _add_common_path_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--control-dir", help="Path to control Git checkout (default: ~/gh/cb/develop)")
+    parser.add_argument(
+        "--control-dir",
+        help="Path to control Git checkout (default: ~/gh/cb/develop, or ~/gh/<repo>/develop for --repo)",
+    )
     parser.add_argument("--parent-dir", help="Parent directory for sibling worktrees (default: <control-dir>/..)")
 
 

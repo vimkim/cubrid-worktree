@@ -32,6 +32,27 @@ def _env_nonempty(env: Mapping[str, str], *names: str) -> str | None:
     return None
 
 
+def _resolve_repo_control_dir(candidate: Path) -> Path:
+    if candidate.is_dir() and not (candidate / ".git").exists():
+        for default_branch in ("develop", "main"):
+            if (candidate / default_branch / ".git").exists():
+                return candidate / default_branch
+    return candidate
+
+
+def _default_control_dir(home: Path, repository: str) -> Path:
+    if is_engine_repository(repository):
+        return home / "gh" / "cb" / "develop"
+    repo_name = repository.rsplit("/", 1)[-1].strip()
+    repo_root = home / "gh" / repo_name
+    for default_branch in ("develop", "main"):
+        if (repo_root / default_branch / ".git").exists():
+            return repo_root / default_branch
+    if (repo_root / ".git").exists():
+        return repo_root
+    return repo_root / "develop"
+
+
 def resolve_config(
     *,
     control_dir: str | Path | None = None,
@@ -43,6 +64,12 @@ def resolve_config(
     active_env = os.environ if env is None else env
     home = Path(active_env.get("HOME", "~")).expanduser() if active_env.get("HOME") else Path.home()
 
+    resolved_repo = (
+        repository.strip()
+        if repository is not None and repository.strip()
+        else _env_nonempty(active_env, "CUBRID_WORKTREE_REPO") or "CUBRID/cubrid"
+    )
+
     raw_control = (
         str(control_dir)
         if control_dir is not None
@@ -51,9 +78,9 @@ def resolve_config(
         )
     )
     resolved_control = (
-        Path(raw_control).expanduser()
+        _resolve_repo_control_dir(Path(raw_control).expanduser())
         if raw_control is not None
-        else home / "gh" / "cb" / "develop"
+        else _default_control_dir(home, resolved_repo)
     )
 
     raw_parent = (
@@ -67,12 +94,6 @@ def resolve_config(
         Path(raw_parent).expanduser()
         if raw_parent is not None
         else resolved_control.parent
-    )
-
-    resolved_repo = (
-        repository.strip()
-        if repository is not None and repository.strip()
-        else _env_nonempty(active_env, "CUBRID_WORKTREE_REPO") or "CUBRID/cubrid"
     )
 
     raw_justfile = (

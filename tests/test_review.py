@@ -1056,5 +1056,121 @@ class ReviewReuseSyncIntegrationTest(unittest.TestCase):
         self.assertEqual(self._git(self.control, "rev-parse", "CBRD-27761-pr-9014"), unmerged_sha)
 
 
+class RepoDefaultConfigResolutionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+
+    def test_resolve_config_derives_control_and_parent_for_repos(self) -> None:
+        base_env = {"HOME": os.fspath(self.home)}
+
+        # 1. Default engine repo CUBRID/cubrid -> ~/gh/cb/develop, ~/gh/cb
+        cfg_engine = resolve_config(env=base_env)
+        self.assertEqual(cfg_engine.control_dir, self.home / "gh" / "cb" / "develop")
+        self.assertEqual(cfg_engine.parent_dir, self.home / "gh" / "cb")
+
+        # 2. Non-engine repo without explicit --control-dir/--parent-dir -> ~/gh/<repo>/develop
+        tc_root = self.home / "gh" / "cubrid-testcases-private-ex"
+        (tc_root / "develop" / ".git").mkdir(parents=True)
+        cfg_tc = resolve_config(repository="CUBRID/cubrid-testcases-private-ex", env=base_env)
+        self.assertEqual(cfg_tc.control_dir, tc_root / "develop")
+        self.assertEqual(cfg_tc.parent_dir, tc_root)
+
+        # 3. Container --control-dir ~/gh/<repo> normalizes to .../develop and parent ~/gh/<repo>
+        cfg_container = resolve_config(
+            control_dir=tc_root,
+            repository="CUBRID/cubrid-testcases-private-ex",
+            env=base_env,
+        )
+        self.assertEqual(cfg_container.control_dir, tc_root / "develop")
+        self.assertEqual(cfg_container.parent_dir, tc_root)
+
+        # 4. Non-engine repo with main/.git resolves .../main, and standalone .git resolves ~/gh/<repo>
+        main_root = self.home / "gh" / "my-main-repo"
+        (main_root / "main" / ".git").mkdir(parents=True)
+        cfg_main = resolve_config(repository="CUBRID/my-main-repo", env=base_env)
+        self.assertEqual(cfg_main.control_dir, main_root / "main")
+        self.assertEqual(cfg_main.parent_dir, main_root)
+
+        flat_root = self.home / "gh" / "flat-repo"
+        (flat_root / ".git").mkdir(parents=True)
+        cfg_flat = resolve_config(repository="CUBRID/flat-repo", env=base_env)
+        self.assertEqual(cfg_flat.control_dir, flat_root)
+        self.assertEqual(cfg_flat.parent_dir, self.home / "gh")
+
+    def test_cli_review_repo_without_control_or_parent_flags_uses_derived_checkout(self) -> None:
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required")
+
+        tc_root = self.home / "gh" / "cubrid-testcases-private-ex"
+        tc_root.mkdir(parents=True)
+        remote = self.home / "tc-origin.git"
+        seed = self.home / "tc-seed"
+        tc_control = tc_root / "develop"
+        git_env = {
+            "HOME": os.fspath(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "HERDR_ENV": "0",
+        }
+        subprocess.run([git, "init", "--bare", "--initial-branch=develop", os.fspath(remote)], env=git_env, check=True, capture_output=True)
+        subprocess.run([git, "clone", os.fspath(remote), os.fspath(seed)], env=git_env, check=True, capture_output=True)
+        (seed / "README.md").write_text("tc\n")
+        subprocess.run([git, "-C", os.fspath(seed), "add", "."], env=git_env, check=True, capture_output=True)
+        subprocess.run([git, "-C", os.fspath(seed), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        subprocess.run([git, "-C", os.fspath(seed), "push", "-u", "origin", "develop"], env=git_env, check=True, capture_output=True)
+        subprocess.run([git, "clone", os.fspath(remote), os.fspath(tc_control)], env=git_env, check=True, capture_output=True)
+
+        real_run = subprocess.run
+
+        def selective_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[:3] == ["gh", "pr", "view"]:
+                payload = {
+                    "number": 4921,
+                    "title": "[CBRD-28107] Testcase PR",
+                    "url": "https://github.com/CUBRID/cubrid-testcases-private-ex/pull/4921",
+                }
+                return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+            merged_kwargs = dict(kwargs)
+            merged_kwargs.setdefault("env", git_env)
+            return real_run(command, **merged_kwargs)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=selective_run),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "review",
+                    "4921",
+                    "--repo",
+                    "CUBRID/cubrid-testcases-private-ex",
+                    "--no-herdr",
+                    "--reuse",
+                    "-n",
+                    "--json",
+                ],
+                env=git_env,
+            )
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        data = json.loads(stdout.getvalue())["data"]
+        self.assertEqual(data["path"], os.fspath(tc_root / "CBRD-28107"))
+        self.assertEqual(
+            data["prepare"],
+            {"status": "skipped", "reason": "non-engine repository (CUBRID/cubrid-testcases-private-ex)"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
