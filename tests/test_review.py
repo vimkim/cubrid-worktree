@@ -280,35 +280,22 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertTrue((self.parent / "CBRD-27325").is_dir())
 
     def test_review_with_herdr_opens_ticket_pr_space_or_sub_tab(self) -> None:
-        herdr_cmds: list[list[str]] = []
-        workspaces_json = '{"result":{"workspaces":[]}}'
+        hcc_cmds: list[list[str]] = []
+        reused_flag = False
 
         def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-            if command[:3] == ["herdr", "workspace", "list"]:
-                herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(command, 0, workspaces_json, "")
-            if command[:3] == ["herdr", "workspace", "create"]:
-                herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(
-                    command,
-                    0,
-                    '{"result":{"workspace":{"workspace_id":"w2"},"tab":{"tab_id":"w2:t1"},"root_pane":{"pane_id":"w2:p1"}}}',
-                    "",
-                )
-            if command[:3] == ["herdr", "pane", "list"]:
-                herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(command, 0, '{"result":{"panes":[]}}', "")
-            if command[:3] == ["herdr", "tab", "create"]:
-                herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(
-                    command,
-                    0,
-                    '{"result":{"tab":{"tab_id":"w1:t2"},"root_pane":{"pane_id":"w1:p2"}}}',
-                    "",
-                )
-            if command[:3] == ["herdr", "workspace", "focus"]:
-                herdr_cmds.append(list(command))
-                return subprocess.CompletedProcess(command, 0, "{}", "")
+            if command[:2] == ["hcc", "spawn"]:
+                hcc_cmds.append(list(command))
+                payload = {
+                    "ok": True,
+                    "schema_version": 1,
+                    "data": {
+                        "reused": reused_flag,
+                        "terminal_key": "core1:t2",
+                        "target": {"address": "t2", "terminal_key": "core1:t2"},
+                    },
+                }
+                return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
             return self._subprocess_run(command, **kwargs)
 
         env = dict(self._env())
@@ -317,7 +304,6 @@ class ReviewWorkflowTest(unittest.TestCase):
         stderr = io.StringIO()
         with (
             mock.patch("subprocess.run", side_effect=fake_run),
-            mock.patch("shutil.which", return_value=None),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -326,36 +312,26 @@ class ReviewWorkflowTest(unittest.TestCase):
         data = json.loads(stdout.getvalue())["data"]
         self.assertEqual(data["space_label"], "CBRD-27325-pr-7887-review")
         self.assertEqual(data["herdr"]["space_label"], "CBRD-27325-pr-7887-review")
-        self.assertIn(
-            [
-                "herdr",
-                "workspace",
-                "create",
-                "--cwd",
-                os.fspath(self.parent / "CBRD-27325"),
-                "--label",
-                "CBRD-27325-pr-7887-review",
-                "--focus",
-            ],
-            herdr_cmds,
-        )
+        self.assertEqual(data["herdr"]["status"], "terminal_created")
+        self.assertIn("cubrid.kind=review", hcc_cmds[0])
+        self.assertIn("cubrid.pr=7887", hcc_cmds[0])
+        self.assertIn("cubrid.ticket=CBRD-27325", hcc_cmds[0])
 
-        # When the ticket Space already exists, reuse it with a `review-pr-7887` sub-tab.
-        herdr_cmds.clear()
-        workspaces_json = '{"result":{"workspaces":[{"workspace_id":"w1","label":"CBRD-27325"}]}}'
+        # Reusing the review worktree passes --on-existing reuse and returns status=reused.
+        hcc_cmds.clear()
+        reused_flag = True
         stdout2 = io.StringIO()
         stderr2 = io.StringIO()
         with (
             mock.patch("subprocess.run", side_effect=fake_run),
-            mock.patch("shutil.which", return_value=None),
             redirect_stdout(stdout2),
             redirect_stderr(stderr2),
         ):
             code2 = main(["review", "7887", "--reuse", "--no-prepare", "--json"], env=env)
         self.assertEqual(code2, 0, stderr2.getvalue())
         data2 = json.loads(stdout2.getvalue())["data"]
-        self.assertEqual(data2["herdr"]["status"], "tab_created")
-        self.assertEqual(data2["herdr"]["workspace_id"], "w1")
+        self.assertEqual(data2["herdr"]["status"], "reused")
+        self.assertEqual(data2["herdr"]["address"], "t2")
         self.assertEqual(data2["herdr"]["tab_label"], "review-pr-7887")
 
     def test_name_pr_is_read_only_and_handles_variants(self) -> None:

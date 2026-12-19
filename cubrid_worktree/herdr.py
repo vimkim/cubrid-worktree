@@ -1,11 +1,10 @@
-"""Herdr Space-per-ticket and Tab-per-derived-worktree placement."""
+"""hc-commander (`hcc`) terminal placement for CUBRID worktrees."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -14,22 +13,28 @@ from typing import Any
 from .errors import CliError
 from .naming import extract_ticket_from_title, review_space_label
 
-_TICKET_SPACE_RE = re.compile(r"^(?!PR-)[A-Za-z][A-Za-z0-9]*-\d+$", re.IGNORECASE)
+_TICKET_RE = re.compile(r"\b(CBRD-\d+)\b", re.IGNORECASE)
+_HC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
-def _run_json_cmd(cmd: list[str], *, allowed: tuple[int, ...] = (0,)) -> tuple[int, dict[str, Any]]:
+def _sanitize_hc_name(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-")
+    candidate = candidate[:32]
+    if _HC_NAME_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def _run_hcc_json(cmd: list[str]) -> dict[str, Any]:
     try:
-        result = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True)
     except FileNotFoundError as exc:
         raise CliError(
             "MISSING_COMMAND",
-            f"Required Herdr command is not installed: {cmd[0]}",
-            fix="Ensure herdr is on PATH or pass --no-herdr.",
+            f"Required orchestration command is not installed: {cmd[0]}",
+            fix="Install hc-commander (`hcc`) or pass --no-herdr.",
         ) from exc
 
     payload: dict[str, Any] = {}
@@ -41,203 +46,83 @@ def _run_json_cmd(cmd: list[str], *, allowed: tuple[int, ...] = (0,)) -> tuple[i
         except json.JSONDecodeError:
             payload = {}
 
-    if result.returncode not in allowed:
-        detail = (result.stderr or result.stdout).strip()
+    if result.returncode != 0 or payload.get("ok") is False:
+        err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        detail = str(err.get("message") or result.stderr or result.stdout).strip()
         raise CliError(
             "HERDR_FAILED",
-            f"Herdr command failed ({' '.join(cmd)}): {detail or f'exit {result.returncode}'}",
-            fix="Check `herdr status` or open the worktree manually.",
+            f"hcc command failed ({' '.join(cmd)}): {detail or f'exit {result.returncode}'}",
+            fix=str(err.get("fix") or "Check `hcc status` or open the worktree manually."),
         )
-    return result.returncode, payload
+    return payload
 
 
-def _list_workspaces() -> list[dict[str, Any]]:
-    _, data = _run_json_cmd(["herdr", "workspace", "list"])
-    workspaces = data.get("result", {}).get("workspaces", [])
-    if not isinstance(workspaces, list):
-        return []
-    return [ws for ws in workspaces if isinstance(ws, dict)]
+def _in_orchestrator_env(env: Mapping[str, str]) -> bool:
+    return bool(env.get("HC_TERMINAL_ID")) or env.get("HERDR_ENV") == "1"
 
 
-def _find_workspace(label: str, workspaces: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-    if workspaces is None:
-        workspaces = _list_workspaces()
-    target = label.casefold()
-    for ws in workspaces:
-        if str(ws.get("label", "")).casefold() == target:
-            return ws
-    if _TICKET_SPACE_RE.fullmatch(label):
-        pr_pattern = re.compile(rf"^{re.escape(label)}-pr-\d+$", re.IGNORECASE)
-        for ws in workspaces:
-            if pr_pattern.fullmatch(str(ws.get("label", ""))):
-                return ws
-    return None
+def _extract_ticket(label: str) -> str | None:
+    m = _TICKET_RE.search(label)
+    return m.group(1).upper() if m else None
 
 
-def _find_matching_pane(workspace_id: str, target_path: Path) -> dict[str, Any] | None:
-    _, data = _run_json_cmd(["herdr", "pane", "list", "--workspace", workspace_id])
-    panes = data.get("result", {}).get("panes", [])
-    if not isinstance(panes, list):
-        return None
-    resolved = target_path.resolve()
-    for pane in panes:
-        if not isinstance(pane, dict):
-            continue
-        for key in ("cwd", "foreground_cwd"):
-            raw = pane.get(key)
-            if not raw:
-                continue
-            try:
-                if Path(str(raw)).resolve() == resolved:
-                    return pane
-            except OSError:
-                continue
-    return None
-
-
-def _active_tab_id(workspace_id: str) -> str | None:
-    _, data = _run_json_cmd(["herdr", "workspace", "get", workspace_id])
-    ws = data.get("result", {}).get("workspace", {})
-    if isinstance(ws, dict):
-        tab_id = ws.get("active_tab_id")
-        return str(tab_id) if isinstance(tab_id, str) and tab_id else None
-    return None
-
-
-def _create_space(
+def _spawn_via_hcc(
     target_path: Path,
-    space_label: str,
     *,
-    focus: bool,
-) -> tuple[str, str | None, str | None]:
-    next_to_current = shutil.which("herdr-next-to-current")
-    if next_to_current:
-        cmd = [
-            "herdr-next-to-current",
-            "workspace",
-            "--cwd",
-            os.fspath(target_path),
-            "--label",
-            space_label,
-            "--json",
-        ]
-        if not focus:
-            cmd.append("--no-focus")
-        rc, data = _run_json_cmd(cmd, allowed=(0, 2, 3, 4))
-        new_id = data.get("new_id")
-        if rc == 0 and isinstance(new_id, str) and new_id:
-            return new_id, _active_tab_id(new_id), None
-        if isinstance(new_id, str) and new_id:
-            # Workspace was already created before a partial placement step; keep it rather than duplicating.
-            return new_id, _active_tab_id(new_id), None
-
-    cmd = [
-        "herdr",
-        "workspace",
-        "create",
-        "--cwd",
-        os.fspath(target_path),
-        "--label",
-        space_label,
-        "--focus" if focus else "--no-focus",
-    ]
-    _, data = _run_json_cmd(cmd)
-    result = data.get("result", {})
-    ws = result.get("workspace", {}) if isinstance(result, dict) else {}
-    tab = result.get("tab", {}) if isinstance(result, dict) else {}
-    pane = result.get("root_pane", {}) if isinstance(result, dict) else {}
-    workspace_id = ws.get("workspace_id")
-    if not isinstance(workspace_id, str) or not workspace_id:
-        raise CliError(
-            "HERDR_FAILED",
-            "Herdr workspace create succeeded without returning workspace_id.",
-            fix="Check `herdr workspace list`.",
-        )
-    tab_id = tab.get("tab_id") if isinstance(tab, dict) else None
-    pane_id = pane.get("pane_id") if isinstance(pane, dict) else None
-    return workspace_id, tab_id if isinstance(tab_id, str) else None, pane_id if isinstance(pane_id, str) else None
-
-
-def _open_in_existing_workspace(
-    existing_ws: dict[str, Any],
-    target_path: Path,
-    space_label: str,
-    tab_label: str | None,
-    *,
-    focus: bool,
-    new_tab: bool,
-) -> dict[str, Any]:
-    workspace_id = str(existing_ws["workspace_id"])
-    actual_space_label = str(existing_ws.get("label", space_label))
-    if not new_tab:
-        matched_pane = _find_matching_pane(workspace_id, target_path)
-        if matched_pane is not None:
-            tab_id = str(matched_pane["tab_id"])
-            pane_id = str(matched_pane["pane_id"])
-            if focus:
-                _run_json_cmd(["herdr", "tab", "focus", tab_id])
-                _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
-            return {
-                "status": "focused_existing",
-                "workspace_id": workspace_id,
-                "tab_id": tab_id,
-                "pane_id": pane_id,
-                "space_label": actual_space_label,
-                "tab_label": tab_label,
-            }
-
-    effective_tab_label = tab_label or target_path.name
-    cmd = [
-        "herdr",
-        "tab",
-        "create",
-        "--workspace",
-        workspace_id,
-        "--cwd",
-        os.fspath(target_path),
-        "--label",
-        effective_tab_label,
-        "--focus" if focus else "--no-focus",
-    ]
-    _, created = _run_json_cmd(cmd)
-    result = created.get("result", {})
-    tab = result.get("tab", {}) if isinstance(result, dict) else {}
-    pane = result.get("root_pane", {}) if isinstance(result, dict) else {}
-    tab_id = tab.get("tab_id") if isinstance(tab, dict) else None
-    pane_id = pane.get("pane_id") if isinstance(pane, dict) else None
-    if focus:
-        _run_json_cmd(["herdr", "workspace", "focus", workspace_id])
-    return {
-        "status": "tab_created",
-        "workspace_id": workspace_id,
-        "tab_id": tab_id,
-        "pane_id": pane_id,
-        "space_label": actual_space_label,
-        "tab_label": effective_tab_label,
-    }
-
-
-def _find_legacy_review_workspace(
-    workspaces: list[dict[str, Any]],
-    target_path: Path,
-    pr_number: int,
-    *,
+    group: str,
+    kind: str,
     ticket: str | None,
-) -> dict[str, Any] | None:
-    legacy_labels = []
+    pr_number: int | None = None,
+    tab_label: str | None = None,
+    role: str = "lead",
+    on_existing: str = "reuse",
+) -> dict[str, Any]:
+    wt_str = os.fspath(target_path)
+    cmd = [
+        "hcc",
+        "spawn",
+        "--group",
+        group,
+        "--role",
+        role,
+        "--cwd",
+        wt_str,
+        "--launcher",
+        "shell",
+        "--label",
+        f"cubrid.kind={kind}",
+        "--label",
+        f"cubrid.worktree={wt_str}",
+        "--on-existing",
+        on_existing,
+        "--actor",
+        "cubrid-worktree",
+    ]
     if ticket:
-        legacy_labels.append(f"{ticket}-pr-{pr_number}".casefold())
-    legacy_labels.append(f"PR-{pr_number}".casefold())
-    for candidate_label in legacy_labels:
-        for ws in workspaces:
-            ws_id = str(ws.get("workspace_id") or "").strip()
-            ws_label = str(ws.get("label") or "").strip()
-            if not ws_id or ws_label.casefold() != candidate_label:
-                continue
-            # Only match a legacy-labelled Space when its pane cwd confirms it owns this review worktree.
-            if _find_matching_pane(ws_id, target_path) is not None:
-                return ws
-    return None
+        cmd.extend(["--label", f"cubrid.ticket={ticket}"])
+    if pr_number is not None:
+        cmd.extend(["--label", f"cubrid.pr={pr_number}"])
+    hc_name = _sanitize_hc_name(tab_label)
+    if hc_name:
+        cmd.extend(["--name", hc_name])
+    cmd.append("--json")
+
+    payload = _run_hcc_json(cmd)
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    target = data.get("target") if isinstance(data.get("target"), dict) else {}
+    address = str(target.get("address") or "")
+    terminal_key = str(data.get("terminal_key") or target.get("terminal_key") or "")
+    reused = bool(data.get("reused", False))
+    return {
+        "status": "reused" if reused else "terminal_created",
+        "terminal_key": terminal_key,
+        "address": address,
+        "workspace_id": address,
+        "tab_id": address,
+        "pane_id": address,
+        "space_label": group,
+        "tab_label": tab_label,
+    }
 
 
 def open_in_herdr(
@@ -251,15 +136,17 @@ def open_in_herdr(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Open or reuse a managed `hc` terminal for a CUBRID implementation worktree."""
+    del focus  # hc-commander does not steal focus.
     active_env = os.environ if env is None else env
-    if active_env.get("HERDR_ENV") != "1":
+    if not _in_orchestrator_env(active_env):
         if force:
             raise CliError(
                 "HERDR_UNAVAILABLE",
-                "HERDR_ENV is not 1; cannot control Herdr outside a Herdr-managed pane.",
-                fix="Run this command from a Herdr pane or pass --no-herdr.",
+                "Neither HC_TERMINAL_ID nor HERDR_ENV=1 is set; cannot open terminal.",
+                fix="Run inside an hc/Herdr terminal or pass --no-herdr.",
             )
-        return {"status": "skipped", "reason": "not inside Herdr (HERDR_ENV!=1)"}
+        return {"status": "skipped", "reason": "not inside hc/Herdr"}
 
     if dry_run:
         return {
@@ -267,33 +154,20 @@ def open_in_herdr(
             "space_label": space_label,
             "tab_label": tab_label,
             "cwd": os.fspath(target_path),
-            "focus": focus,
             "new_tab": new_tab,
         }
 
-    existing_ws = _find_workspace(space_label)
-    if existing_ws is not None:
-        return _open_in_existing_workspace(
-            existing_ws,
-            target_path,
-            space_label,
-            tab_label,
-            focus=focus,
-            new_tab=new_tab,
-        )
-
-    workspace_id, tab_id, pane_id = _create_space(target_path, space_label, focus=focus)
-    if tab_label and tab_id:
-        _run_json_cmd(["herdr", "tab", "rename", tab_id, tab_label])
-
-    return {
-        "status": "workspace_created",
-        "workspace_id": workspace_id,
-        "tab_id": tab_id,
-        "pane_id": pane_id,
-        "space_label": space_label,
-        "tab_label": tab_label,
-    }
+    ticket = _extract_ticket(space_label) or _extract_ticket(target_path.name)
+    on_existing = "new" if (new_tab and tab_label) else "reuse"
+    return _spawn_via_hcc(
+        target_path,
+        group=space_label,
+        kind="impl",
+        ticket=ticket,
+        tab_label=tab_label,
+        role="lead",
+        on_existing=on_existing,
+    )
 
 
 def open_review_in_herdr(
@@ -309,7 +183,8 @@ def open_review_in_herdr(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Open a PR review worktree in a `review-pr-<N>` tab of an existing ticket Space, or an isolated `-review` Space."""
+    """Open or reuse a managed `hc` review terminal with canonical `cubrid.*` labels."""
+    del focus
     resolved_ticket: str | None = None
     if isinstance(ticket, str) and ticket.strip():
         resolved_ticket = ticket.strip().upper()
@@ -317,70 +192,33 @@ def open_review_in_herdr(
         resolved_ticket = extract_ticket_from_title(title)
 
     space_label = review_space_label(pr_number, ticket=resolved_ticket, title=title)
+    effective_tab = tab_label or f"review-pr-{pr_number}"
     active_env = os.environ if env is None else env
-    if active_env.get("HERDR_ENV") != "1" or dry_run:
-        return open_in_herdr(
-            target_path,
-            space_label,
-            tab_label=tab_label,
-            focus=focus,
-            new_tab=new_tab,
-            force=force,
-            dry_run=dry_run,
-            env=env,
-        )
-
-    workspaces = _list_workspaces()
-    existing_ws = _find_workspace(space_label, workspaces=workspaces)
-    if existing_ws is None:
-        legacy_ws = _find_legacy_review_workspace(
-            workspaces,
-            target_path,
-            pr_number,
-            ticket=resolved_ticket,
-        )
-        if legacy_ws is not None:
-            ws_id = str(legacy_ws["workspace_id"])
-            updated_ws = dict(legacy_ws)
-            try:
-                _run_json_cmd(["herdr", "workspace", "rename", ws_id, space_label])
-                updated_ws["label"] = space_label
-            except CliError:
-                pass
-            existing_ws = updated_ws
-
-    if existing_ws is not None:
-        return _open_in_existing_workspace(
-            existing_ws,
-            target_path,
-            space_label,
-            tab_label,
-            focus=focus,
-            new_tab=new_tab,
-        )
-
-    if resolved_ticket:
-        ticket_ws = _find_workspace(resolved_ticket, workspaces=workspaces)
-        if ticket_ws is not None:
-            review_tab_label = tab_label or f"review-pr-{pr_number}"
-            return _open_in_existing_workspace(
-                ticket_ws,
-                target_path,
-                str(ticket_ws.get("label", resolved_ticket)),
-                review_tab_label,
-                focus=focus,
-                new_tab=new_tab,
+    if not _in_orchestrator_env(active_env):
+        if force:
+            raise CliError(
+                "HERDR_UNAVAILABLE",
+                "Neither HC_TERMINAL_ID nor HERDR_ENV=1 is set; cannot open review terminal.",
+                fix="Run inside an hc/Herdr terminal or pass --no-herdr.",
             )
+        return {"status": "skipped", "reason": "not inside hc/Herdr"}
 
-    workspace_id, tab_id, pane_id = _create_space(target_path, space_label, focus=focus)
-    if tab_label and tab_id:
-        _run_json_cmd(["herdr", "tab", "rename", tab_id, tab_label])
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "space_label": space_label,
+            "tab_label": effective_tab,
+            "cwd": os.fspath(target_path),
+            "new_tab": new_tab,
+        }
 
-    return {
-        "status": "workspace_created",
-        "workspace_id": workspace_id,
-        "tab_id": tab_id,
-        "pane_id": pane_id,
-        "space_label": space_label,
-        "tab_label": tab_label,
-    }
+    return _spawn_via_hcc(
+        target_path,
+        group=space_label,
+        kind="review",
+        ticket=resolved_ticket,
+        pr_number=pr_number,
+        tab_label=effective_tab,
+        role="worker",
+        on_existing="reuse",
+    )
